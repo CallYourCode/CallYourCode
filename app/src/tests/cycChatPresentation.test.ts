@@ -10,6 +10,7 @@ import type {CycMessage, CycSession, CycSessionEvent} from '../types';
 import {setFormatted, tableFrom} from '../features/chat/content';
 import {
   textMessage,
+  setMessagePin,
   replyPanel,
   MESSAGE_TEXT_UTILS,
   MESSAGE_CONTENT_UTILS,
@@ -89,6 +90,59 @@ describe('message body geometry is painted on the producer', () => {
       () => {}
     ).querySelector('.cyc-message-text')!;
     expect(audio.classList.contains('text-[length:14px]')).toBe(true);
+  });
+
+  test('only structured or explicit multi-line text bodies opt into the reading minimum', () => {
+    for (const role of ['user', 'claude'] as const) {
+      for (const text of [
+        'one\ntwo',
+        'one\n\ntwo',
+        '- item',
+        '1. item',
+        '# Heading',
+        '> quote',
+        '```\nx\n```',
+        '| a |\n| - |\n| b |'
+      ]) {
+        expect(
+          textMessage(msg({role, text}), true, true).querySelector('.cyc-block-body')
+        ).not.toBeNull();
+      }
+      for (const text of ['ok', 'Yes, done', ' **Done** ', '\nok\n', 'run `x`']) {
+        expect(
+          textMessage(msg({role, text}), true, true).querySelector('.cyc-block-body')
+        ).toBeNull();
+      }
+      const block = textMessage(msg({role, text: '1. one\n2. two'}), true, true);
+      setMessagePin(block, true);
+      const pin = block.querySelector('.cyc-stamp-pin')!;
+      expect(pin.closest('.cyc-stamp-flow')).not.toBeNull();
+      expect(pin.nextElementSibling?.getAttribute('data-act')).toBe('copy');
+      expect(block.querySelectorAll('.cyc-stamp')).toHaveLength(1);
+      const replyTo = {ts: 1, role: 'claude' as const, title: 'Claude', text: 'one\ntwo'};
+      expect(
+        textMessage(msg({role, text: 'ok', replyTo}), true, true).querySelector('.cyc-block-body')
+      ).toBeNull();
+      expect(
+        audioMessage(
+          msg({role, kind: 'voice', text: 'one\ntwo'}),
+          true,
+          true,
+          () => {}
+        ).querySelector('.cyc-block-body')
+      ).toBeNull();
+      expect(
+        fileMessage(
+          msg({
+            role,
+            text: 'one\ntwo',
+            file: {docId: 'd', name: 'notes.txt', size: 12, fileKind: 'text'}
+          }),
+          true,
+          true
+        ).querySelector('.cyc-block-body')
+      ).toBeNull();
+    }
   });
 
   test('the group-last row gets the wider bottom gap, others the base gap', () => {

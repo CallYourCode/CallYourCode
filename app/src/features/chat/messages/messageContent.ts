@@ -293,6 +293,14 @@ export function textMessage(
   // the trailing text-[14px]; every other body inherits the 16px base.
   const message = h('div', 'cyc-message-text ' + MESSAGE_TEXT_UTILS + ' text-[14px]');
   setFormatted(message, m.text);
+  // Classify the body before adding reply/stamp/playback metadata. Only plain
+  // text bubbles opt in; captions, attachments and voice keep their own sizing.
+  if (
+    m.text.trim().includes('\n') ||
+    message.querySelector('ol, ul, .cyc-md-h, .cyc-md-callout, .cyc-code-frame, table')
+  ) {
+    message.classList.add('cyc-block-body');
+  }
 
   if (m.scheduled) {
     const from = h('div', 'cyc-msg-scheduled mb-0.5 flex items-center gap-1 text-xs opacity-75');
