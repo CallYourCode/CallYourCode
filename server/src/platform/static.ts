@@ -34,7 +34,6 @@ export const CSP = [
   "media-src 'self' data: blob: https: http:",
   "font-src 'self' data:",
   "connect-src 'self' https: wss: ws: http: blob:",
-  "manifest-src 'self' blob:",
   "worker-src 'self' blob:",
   "frame-src 'self' blob:",
   "object-src 'none'",
