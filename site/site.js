@@ -1,18 +1,27 @@
-// Theme toggle (persisted, default dark) + copy buttons + docs hash routing.
+// Theme switcher (system / light / dark, persisted; system follows the device) + copy buttons + docs hash routing.
 (function () {
   var root = document.documentElement;
-  function theme() { return root.dataset.theme || "dark"; }
+  var MODES = ["system", "light", "dark"];
+  var media = window.matchMedia ? window.matchMedia("(prefers-color-scheme: light)") : null;
+  function pref() { try { var v = localStorage.getItem("cyc-theme"); return MODES.indexOf(v) >= 0 ? v : "system"; } catch (e) { return "system"; } }
+  function apply() {
+    var p = pref();
+    root.dataset.theme = p === "system" ? (media && media.matches ? "light" : "dark") : p;
+    if (toggle) toggle.textContent = p;
+  }
   var toggle = document.querySelector(".theme-toggle");
-  function paintToggle() { if (toggle) toggle.textContent = theme() === "dark" ? "light" : "dark"; }
   if (toggle) {
     toggle.addEventListener("click", function () {
-      var next = theme() === "dark" ? "light" : "dark";
-      root.dataset.theme = next;
+      var next = MODES[(MODES.indexOf(pref()) + 1) % MODES.length];
       try { localStorage.setItem("cyc-theme", next); } catch (e) {}
-      paintToggle();
+      apply();
     });
-    paintToggle();
   }
+  if (media) {
+    if (media.addEventListener) media.addEventListener("change", apply);
+    else if (media.addListener) media.addListener(apply);
+  }
+  apply();
 
   var CMD = "curl -fsSL https://callyourcode.com/install.sh | sh";
   document.querySelectorAll("[data-copy]").forEach(function (btn) {
