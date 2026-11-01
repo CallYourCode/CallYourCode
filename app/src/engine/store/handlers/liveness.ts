@@ -24,11 +24,12 @@ export function wireLiveness(conn: Conn, _ctx: HandlerCtx): void {
     notify();
   });
 
-  client.on('host', (user, host) => {
+  client.on('host', (user, host, name) => {
+    conn.name = name ?? '';
     if (host) {
       conn.user = user || null;
       conn.host = host;
-      rememberHostName(conn.key, conn.user, conn.host);
+      rememberHostName(conn.key, conn.user, conn.host, conn.name);
     }
 
     conn.helloSettled = true;

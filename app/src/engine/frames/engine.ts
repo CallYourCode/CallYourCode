@@ -172,7 +172,7 @@ const host: FrameHandler = (ctx, frame) => {
     h = String(frame.host ?? '');
 
   ctx.rememberUserHost(`${u}@${h}`);
-  ctx.emit('host', u, h);
+  ctx.emit('host', u, h, typeof frame.name === 'string' ? frame.name : '');
 };
 
 export const engineFrameHandlers: [string, FrameHandler][] = [

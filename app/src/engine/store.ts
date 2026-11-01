@@ -445,6 +445,7 @@ function declaredTabs(c: Conn, hostCounts: Map<string, number>): CycTabInfo[] {
   }
 
   let label = c.hostname;
+  if (c.name) return [{...base, id: tid(c.key, ''), tabKey: '', label: c.name, detail: null}];
   if (c.host) {
     label = hostCounts.get(c.host)! > 1 && c.user ? c.user : c.host;
   }
@@ -491,6 +492,21 @@ export function tabs(): CycTabInfo[] {
     return i === -1 ? order.length + declared.indexOf(t) : i;
   };
   return [...declared].sort((a, b) => rank(a) - rank(b));
+}
+
+// A deployment name is host metadata, not a pairing or session identity.
+export function deploymentName(engineKey: string | null): string {
+  return (engineKey ? connOf(engineKey) : conns[0])?.name ?? '';
+}
+
+export async function setDeploymentName(engineKey: string | null, name: string): Promise<boolean> {
+  const conn = engineKey ? connOf(engineKey) : conns[0];
+  if (!conn) return false;
+  const result = await postIntent(conn.key, '/engine/name', {name});
+  if (!result.ok || typeof result.json.name !== 'string') return false;
+  conn.name = result.json.name;
+  notify();
+  return true;
 }
 
 export function engineKeyOfTab(tabId: string | null | undefined): string | null {

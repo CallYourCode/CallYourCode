@@ -16,6 +16,8 @@ const fake = vi.hoisted(() => ({
 
 // Minimal engine seams needed to construct the settings pane in jsdom.
 vi.mock('../engine/store', () => ({
+  deploymentName: () => '',
+  setDeploymentName: vi.fn(async () => true),
   overlayEnabled: () => false,
   setOverlayEnabled: vi.fn(async () => {}),
   globalSettings: () => ({sound: false, geom: false, speed: 1, keymap: {}}),

@@ -425,12 +425,39 @@ export function indexMsgBlobs(agentId: string, m: ChatMsg): void {
 let engineSettingsOnDisk: Record<string, unknown> = {};
 let settingsWriteChain: Promise<void> = Promise.resolve();
 
+let displayName = "";
+export function engineName(): string { return displayName; }
+
+export function validateEngineName(value: unknown): string {
+  if (typeof value !== "string") throw new Error("Name must be text");
+  const name = value.trim();
+  if (name.length > 40 || /[\x00-\x1f\x7f]/.test(name)) {
+    throw new Error("Name must be at most 40 characters, without control characters");
+  }
+  return name;
+}
+
+// Commit only after the atomic write. The shared queue prevents voice/order
+// saves from overwriting a concurrent rename with a stale snapshot.
+export function setEngineName(value: unknown): Promise<string> {
+  const name = validateEngineName(value);
+  const file = settingsFile();
+  const saved = settingsWriteChain.then(async () => {
+    const out = {...engineSettingsOnDisk, v: 1, defaultVoice, order: manualOrder, name};
+    await writeAtomicPrivate(file, JSON.stringify(out, null, 2) + "\n");
+    displayName = name;
+    return name;
+  });
+  settingsWriteChain = saved.then(() => {}, () => {});
+  return saved;
+}
+
 function saveEngineSettings(): void {
   /* the spread keeps any field a newer build wrote that this one does not know */
-  const out = { ...engineSettingsOnDisk, v: 1, defaultVoice, order: manualOrder };
   const SETTINGS_FILE = settingsFile();
   settingsWriteChain = settingsWriteChain.then(async () => {
     try {
+      const out = { ...engineSettingsOnDisk, v: 1, defaultVoice, order: manualOrder, name: displayName };
       await writeAtomicPrivate(SETTINGS_FILE, JSON.stringify(out, null, 2) + "\n");
     } catch (e) {
       console.error("[settings.json] could not persist:", e);
@@ -465,6 +492,8 @@ export async function loadSessionState(d: SessionStateDeps): Promise<void> {
   } catch (e) {
     console.error("[settings.json] could not read:", e);
   }
+  try { displayName = validateEngineName(engineSettingsOnDisk.name ?? ""); }
+  catch { displayName = ""; }
   defaultVoice = typeof engineSettingsOnDisk.defaultVoice === "string"
     ? engineSettingsOnDisk.defaultVoice : "";
   try {
@@ -945,6 +974,7 @@ export function resetForTest(): void {
   paneBindings.clear();
   engineSettingsOnDisk = {};
   settingsWriteChain = Promise.resolve();
+  displayName = "";
   defaultVoice = "";
   manualOrder = [];
   deps = null;

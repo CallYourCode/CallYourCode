@@ -399,7 +399,7 @@ describe('engine family', () => {
     const {ctx, emitted, remembered} = fakeCtx();
     dispatchFrame(ctx, {t: 'host', user: 'ada', host: 'boxer'});
     expect(remembered).toEqual(['ada@boxer']);
-    expect(emitted[0]).toEqual(['host', ['ada', 'boxer']]);
+    expect(emitted[0]).toEqual(['host', ['ada', 'boxer', '']]);
   });
   test('schedules: an unknown frame is dropped whole', () => {
     const {ctx, emitted} = fakeCtx();
@@ -426,4 +426,11 @@ describe('say family', () => {
       ['sayDone', ['s1', 'm1', undefined]]
     ]);
   });
+});
+
+test('host display name is separate from the remembered pairing identity', () => {
+  const {ctx, emitted, remembered} = fakeCtx();
+  dispatchFrame(ctx, {t: 'host', user: 'ada', host: 'boxer', name: 'Studio'});
+  expect(remembered).toEqual(['ada@boxer']);
+  expect(emitted[0]).toEqual(['host', ['ada', 'boxer', 'Studio']]);
 });

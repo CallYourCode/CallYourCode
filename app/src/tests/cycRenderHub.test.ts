@@ -1,5 +1,7 @@
 import {beforeEach, describe, expect, test, vi} from 'vitest';
 const fake = vi.hoisted(() => ({
+  name: '',
+  engineKey: 'e1',
   tabs: [] as unknown[],
   sessions: [] as Array<{id: string}>,
   gestureActive: false,
@@ -21,6 +23,7 @@ const fake = vi.hoisted(() => ({
   chip: {harness: true, model: true} as Record<string, boolean>
 }));
 vi.mock('../engine/store', () => ({
+  deploymentName: (key: string) => (key === 'e1' ? fake.name : 'Distribution'),
   tabs: () => fake.tabs,
   list: () => fake.sessions,
   contentVersion: (s: {id: string}) => {
@@ -83,7 +86,7 @@ vi.mock('../sessionSelectors', async () => {
   return {
     active: (): unknown => fake.active,
     allSessions: () => fake.sessions,
-    activeEngineKey: () => 'e1',
+    activeEngineKey: () => fake.engineKey,
     isDead: (s: {alive?: boolean} | null) => !!s && s.alive === false,
     projectMembership: membership,
     projectArchive: archive,
@@ -173,6 +176,8 @@ function mk() {
   return {deps, list, tp, cs, hub: createRenderHub(deps)};
 }
 beforeEach(() => {
+  fake.name = '';
+  fake.engineKey = 'e1';
   fake.tabs = [];
   fake.sessions = [];
   fake.gestureActive = false;
@@ -215,7 +220,11 @@ describe('the settle-regime choke point', () => {
 describe('surface version gates (#403a)', () => {
   test('a settings-only pin broadcast repaints the strip and brackets the pin stamp update', () => {
     const {hub, tp, cs} = mk();
-    const s = {id: 's1', messages: [] as Record<string, unknown>[], settings: {pins: [] as unknown[]}};
+    const s = {
+      id: 's1',
+      messages: [] as Record<string, unknown>[],
+      settings: {pins: [] as unknown[]}
+    };
     fake.sessions = [s];
     fake.active = s;
     sessionState.activeId = 's1';
@@ -869,4 +878,21 @@ describe('dead-session archive: the list surface key folds the lens', () => {
     hub.render(true);
     expect(listPaints(list)).toBe(lp + 1);
   });
+});
+
+test('browser title follows live host name, active engine switches, and empty default', () => {
+  const {hub} = mk();
+  fake.name = 'Studio';
+  hub.render(true);
+  expect(document.title).toBe('Studio');
+  fake.name = '<b>Renamed</b>';
+  hub.render(true);
+  expect(document.title).toBe('<b>Renamed</b>');
+  fake.engineKey = 'e2';
+  hub.render();
+  expect(document.title).toBe('Distribution');
+  fake.engineKey = 'e1';
+  fake.name = '';
+  hub.render(true);
+  expect(document.title).toBe('CallYourCode');
 });
