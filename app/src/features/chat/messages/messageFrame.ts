@@ -15,8 +15,8 @@ export function docFrameEl(): HTMLDivElement {
   return messageFrameEl();
 }
 
-// Paints the single responsive frame-width token on the list inner; every
-// `.cyc-message-frame` reads it by inheritance. Phone allows the frame 2.75rem
+// Paints the responsive frame maximum and text-block minimum on the list inner;
+// every `.cyc-message-frame` inherits them. Phone allows the frame 2.75rem
 // of side room: the 0.5rem near-edge margin the frame carries (messageFrameEl)
 // plus 2.25rem of clearance on the far side. Wider layouts use the 30rem
 // reading column.
@@ -24,6 +24,10 @@ export function paintMessageFrameWidth(inner: HTMLElement): void {
   const run = (p: Presentation) => {
     const value = p.width === 'phone' ? 'calc(100% - 2.75rem)' : '30rem';
     inner.style.setProperty('--cyc-msg-frame-max', value);
+    inner.style.setProperty(
+      '--cyc-msg-block-min',
+      p.width === 'phone' ? 'calc((100% - 2.75rem) * 0.78)' : 'min(var(--cyc-msg-frame-max), 22rem)'
+    );
   };
   paintPresentation(inner, run);
 }

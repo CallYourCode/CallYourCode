@@ -115,6 +115,18 @@
   width: 100%;
 }
 
+/* A structured or explicitly multi-line text body needs reading room, not a
+   content-sized sliver. Percentages resolve against the row, like the frame max:
+   78% of the available phone frame, or 22rem within the wider 30rem column.
+   The content fills the enlarged frame in both directions (sent uses ml-auto).
+   Only textMessage marks a body, so media, voice and reply excerpts do not opt in. */
+.cyc-message-frame:has(.cyc-block-body) {
+  min-width: var(--cyc-msg-block-min);
+}
+.cyc-message-content:has(> .cyc-block-body) {
+  width: 100%;
+}
+
 .cyc-message .cyc-transcript {
   margin-bottom: 0.75rem;
   margin-top: 0.25rem;
