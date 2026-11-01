@@ -652,7 +652,13 @@ export function createSettingsPane(deps: SettingsPaneDeps) {
     }
   };
   nameSave.addEventListener('click', () => {
-    const key = nameEngineKey;
+    const key = activeEngineKey();
+    // Local navigation need not notify the store. Never apply a draft from
+    // the previously displayed system to either deployment after a switch.
+    if (key !== nameEngineKey) {
+      refreshName();
+      return;
+    }
     const value = nameInput.value;
     nameSave.disabled = true;
     void engine
@@ -1073,6 +1079,8 @@ export function createSettingsPane(deps: SettingsPaneDeps) {
     refreshPushRow,
 
     refreshArchivedRow,
+
+    refreshName,
 
     hasOpenSubPage: () => !!openSubPage,
 

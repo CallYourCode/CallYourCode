@@ -264,11 +264,12 @@ function buildApp() {
   nav.setCloseSettingsSubPage(settingsUI.closeSubPage);
   // Opening settings re-reads the real push state (permission plus live
   // subscription) so the toggle never shows a stale stored flag, and
-  // re-counts the Archived row (a tab switch changes the scope with no
-  // store notify).
+  // refreshes Name and re-counts the Archived row (a tab switch changes
+  // the scope with no store notify).
   const openSettings = () => {
     void settingsUI.refreshPushRow();
     settingsUI.refreshArchivedRow();
+    settingsUI.refreshName();
     setSettingsOpen(true);
   };
   burger.addEventListener('click', openSettings);

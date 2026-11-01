@@ -2,14 +2,16 @@ import {afterEach, beforeEach, expect, test, vi} from 'vitest';
 
 const hostState = vi.hoisted(() => ({
   name: '',
+  otherName: 'Distribution',
   key: 'engine-one',
   subscribers: new Set<() => void>()
 }));
 // Minimal engine seams needed to construct the settings pane in jsdom.
 vi.mock('../engine/store', () => ({
-  deploymentName: () => hostState.name,
-  setDeploymentName: vi.fn(async (_key, name: string) => {
-    hostState.name = name.trim();
+  deploymentName: (key: string) => (key === 'engine-two' ? hostState.otherName : hostState.name),
+  setDeploymentName: vi.fn(async (key: string, name: string) => {
+    if (key === 'engine-two') hostState.otherName = name.trim();
+    else hostState.name = name.trim();
     for (const fn of hostState.subscribers) fn();
     return true;
   }),
@@ -70,6 +72,9 @@ const stubDeps = () => ({
 
 beforeEach(() => {
   hostState.name = '';
+  hostState.otherName = 'Distribution';
+  hostState.key = 'engine-one';
+  vi.mocked(engine.setDeploymentName).mockClear();
   hostState.subscribers.clear();
   document.body.innerHTML = '<meta name="apple-mobile-web-app-title" content="CallYourCode">';
 });
@@ -123,4 +128,44 @@ test('Settings host headings reuse the live display name as plain text', () => {
   const headings = [...pane.el.querySelectorAll('.cyc-toolbar-scope-heading')];
   expect(headings.map((h) => h.textContent)).toEqual(['<b>Studio</b>', 'Other']);
   expect(pane.el.querySelector('b')).toBeNull();
+});
+
+test('opening Settings after an engine switch refreshes Name and saves only that deployment', async () => {
+  hostState.name = 'Studio';
+  const pane = createSettingsPane(stubDeps());
+  const input = pane.el.querySelector<HTMLInputElement>('input[aria-label="Name"]')!;
+  const save = [...pane.el.querySelectorAll('button')].find((b) => b.textContent === 'Save name')!;
+  expect(input.value).toBe('Studio');
+
+  // A local tab switch does not emit an engine-store notification.
+  hostState.key = 'engine-two';
+  pane.refreshName();
+  expect(input.value).toBe('Distribution');
+  input.value = 'Renamed distribution';
+  save.click();
+  await vi.waitFor(() => expect(save.disabled).toBe(false));
+  expect(engine.setDeploymentName).toHaveBeenCalledExactlyOnceWith(
+    'engine-two',
+    'Renamed distribution'
+  );
+  expect(hostState.name).toBe('Studio');
+  expect(hostState.otherName).toBe('Renamed distribution');
+  expect(input.value).toBe('Renamed distribution');
+
+  hostState.key = 'engine-one';
+  pane.refreshName();
+  expect(input.value).toBe('Studio');
+});
+
+test('a stale Name draft cannot rename a deployment after the active engine changes', () => {
+  hostState.name = 'Studio';
+  const pane = createSettingsPane(stubDeps());
+  const input = pane.el.querySelector<HTMLInputElement>('input[aria-label="Name"]')!;
+  input.value = 'Draft for studio';
+  hostState.key = 'engine-two';
+  [...pane.el.querySelectorAll('button')].find((b) => b.textContent === 'Save name')!.click();
+  expect(engine.setDeploymentName).not.toHaveBeenCalled();
+  expect(input.value).toBe('Distribution');
+  expect(hostState.name).toBe('Studio');
+  expect(hostState.otherName).toBe('Distribution');
 });
