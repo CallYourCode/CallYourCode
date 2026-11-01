@@ -1,7 +1,7 @@
 import {defineConfig} from '@playwright/test';
 import {resolve} from 'node:path';
 
-const port = Number(process.env.CYC_OFFLINE_PORT || 8398);
+const port = Number(process.env.CYC_OFFLINE_PORT || 8295);
 export default defineConfig({
   testDir: './e2e/offline',
   testMatch: 'bubble-width.spec.ts',
