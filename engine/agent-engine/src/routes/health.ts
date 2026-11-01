@@ -9,6 +9,9 @@ import { utterQueue } from "../chat/deliver.ts";
 import { json, requireLocal, requireOwner } from "../transport/httpx.ts";
 import { unsubmitted } from "../chat/pane-deliver.ts";
 import { agentMetas, paneBindings, sessionStateProbe } from "../sessions/session-state.ts";
+import { readJsonCapped } from "../storage/body-limits.ts";
+import { broadcast } from "../transport/wire.ts";
+import { engineName, setEngineName, validateEngineName } from "../sessions/session-state.ts";
 import { hasIngest } from "../chat/ingest.ts";
 
 /* WHICH REV A .deployed-rev STAMP FILE NAMES.
@@ -50,6 +53,20 @@ export async function healthRoutes(ctx: RoutesCtx, req: Request, url: URL, path:
     });
   }
 
+
+  if (req.method === "POST" && path === "/engine/name") {
+    const denied = await requireOwner(req, server);
+    if (denied) return denied;
+    const got = await readJsonCapped(req, 1024);
+    if (!got.ok) return got.response;
+    let name: string;
+    try { name = validateEngineName((got.value as {name?: unknown} | null)?.name); }
+    catch (e) { return json({ok: false, error: (e as Error).message}, 400); }
+    try { await setEngineName(name); }
+    catch { return json({ok: false, error: "Could not save name"}, 500); }
+    broadcast({t: "host", user: ctx.engineUser, host: ctx.engineHost, name: engineName()});
+    return json({ok: true, name: engineName()});
+  }
 
   if (path === "/health") {
     /* TRIMMED to bootstrap metadata (sealed-transport enforcement): {ok, rev}

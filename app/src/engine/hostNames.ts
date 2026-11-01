@@ -1,4 +1,4 @@
-type HostName = {user: string | null; host: string | null};
+type HostName = {user: string | null; host: string | null; name?: string};
 
 const KEY = 'cyc-host-names';
 
@@ -16,18 +16,21 @@ function read(): Stored {
 
 export function cachedHostName(engineKey: string): HostName | null {
   const e = read()[engineKey];
-  return e && typeof e === 'object' ? {user: e.user ?? null, host: e.host ?? null} : null;
+  return e && typeof e === 'object'
+    ? {user: e.user ?? null, host: e.host ?? null, name: typeof e.name === 'string' ? e.name : ''}
+    : null;
 }
 
 export function rememberHostName(
   engineKey: string,
   user: string | null,
-  host: string | null
+  host: string | null,
+  name = ''
 ): void {
   if (!host) return;
   try {
     const all = read();
-    all[engineKey] = {user: user || null, host};
+    all[engineKey] = {user: user || null, host, name};
     localStorage.setItem(KEY, JSON.stringify(all));
   } catch {}
 }

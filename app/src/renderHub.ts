@@ -1,4 +1,5 @@
 import * as engine from './engine/store';
+import {applyDeploymentTitle} from './features/settings/deploymentTitle';
 import type {CycEngineSession} from './engine/store';
 import type {CycMediaItem, CycMessage, CycSession, CycSessionEvent} from './types';
 import {sessionState, dataState} from './sessionState';
@@ -18,6 +19,7 @@ import {uploadKey} from '@/features/chat/content';
 import {localUploadUrl} from '@/features/composer/localUploadUrls';
 import {
   active,
+  activeEngineKey,
   allSessions,
   isDead,
   projectArchive,
@@ -359,6 +361,7 @@ export function createRenderHub(deps: RenderHubDeps) {
   }
   function renderInner(fromStore: boolean) {
     renderCount++;
+    applyDeploymentTitle(engine.deploymentName(activeEngineKey()));
 
     if (fromStore && interactionWindow.active('gesture')) {
       renderDirty = true;

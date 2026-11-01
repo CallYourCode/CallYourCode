@@ -20,7 +20,7 @@ import { askOf } from "../chat/asks.ts";
 import { contextPctOf, modelOf, claudeTitleOf } from "./context-cache.ts";
 import { subagentsRunningOf } from "./subagent-count.ts";
 import { sessions, getManualOrder, nameOverrideOf, settingsOf, photoOf,
-  type Session } from "./session-state.ts";
+  engineName, type Session } from "./session-state.ts";
 import { clients, send } from "../transport/wire.ts";
 import type { Sock } from "../transport/sock.ts";
 import type { PluginDecl } from "../plugins/platform/spec.ts";
@@ -426,6 +426,6 @@ export function sendHelloBurst(ws: Sock) {
     send(ws, voiceFrame(C().voicePublicUrl, healthy,
       C().voiceReady?.() ?? { stt: healthy, tts: healthy }));
   }
-  send(ws, { t: "host", user: C().engineUser, host: C().engineHost });
+  send(ws, { t: "host", user: C().engineUser, host: C().engineHost, name: engineName() });
   sendFullSessions(ws);
 }

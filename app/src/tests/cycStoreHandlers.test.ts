@@ -111,7 +111,7 @@ function spyCtx(over: Partial<HandlerCtx> = {}): HandlerCtx {
     fireAnswerResult: vi.fn(),
     fireSay: vi.fn(),
     fireSayGrow: vi.fn(),
-    fireSayDone: vi.fn(),
+    fireSayDone: vi.fn()
   };
   return {...base, ...over};
 }
@@ -281,6 +281,16 @@ describe('liveness family', () => {
     fire('host', 'me', 'box');
     expect(conn.user).toBe('me');
     expect(conn.host).toBe('box');
+  });
+  test('host metadata carries the deployment display name without changing identity', () => {
+    const {conn, fire} = fakeConn();
+    wireLiveness(conn, spyCtx());
+    fire('host', 'me', 'box', '<b>Studio</b>');
+    expect(conn.name).toBe('<b>Studio</b>');
+    expect(conn.user).toBe('me');
+    expect(conn.host).toBe('box');
+    fire('host', 'me', 'box', '');
+    expect(conn.name).toBe('');
   });
   test('voiceHealth and plugins replace the conn facts whole', () => {
     const {conn, fire} = fakeConn();

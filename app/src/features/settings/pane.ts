@@ -625,6 +625,69 @@ export function createSettingsPane(deps: SettingsPaneDeps) {
   // theme changes (the pane persists across theme toggles).
   registerThemePainter(settingsPane, () => paintKeymap());
 
+  const nameInput = h(
+    'input',
+    'w-full min-w-0 rounded-lg border border-[var(--cyc-border)] bg-transparent px-3 py-2 text-[length:1rem] text-[var(--cyc-text)]'
+  );
+  nameInput.type = 'text';
+  nameInput.maxLength = 40;
+  nameInput.placeholder = 'CallYourCode';
+  nameInput.setAttribute('aria-label', 'Name');
+  nameInput.autocomplete = 'off';
+  const nameLabel = h('label', 'block px-4 pt-3 pb-1 font-semibold');
+  nameLabel.textContent = 'Name';
+  nameLabel.append(nameInput);
+  const nameSave = h('button', 'mx-4 mb-3 rounded-lg px-3 py-2 text-[var(--cyc-accent)]');
+  nameSave.type = 'button';
+  nameSave.textContent = 'Save name';
+  let nameEngineKey: string | null = null;
+  let nameConfirmed: string | undefined;
+  const refreshName = (force = false) => {
+    const key = activeEngineKey();
+    const name = engine.deploymentName(key);
+    if (force || key !== nameEngineKey || name !== nameConfirmed) {
+      nameInput.value = name;
+      nameConfirmed = name;
+      nameEngineKey = key;
+    }
+  };
+  nameSave.addEventListener('click', () => {
+    const key = nameEngineKey;
+    const value = nameInput.value;
+    nameSave.disabled = true;
+    void engine
+      .setDeploymentName(key, value)
+      .then((ok) => {
+        if (!ok) {
+          saveFailed();
+          return;
+        }
+        if (key === nameEngineKey) refreshName(true);
+        toast('Name saved');
+        deps.render();
+      })
+      .finally(() => {
+        nameSave.disabled = false;
+      });
+  });
+  nameInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      nameSave.click();
+    }
+  });
+  refreshName();
+  deps.onTeardown(engine.subscribe(() => refreshName()));
+  const nameSection = settingsCard(
+    {
+      heading: 'Connected system',
+      footer:
+        'Browser tab name on every device paired to this system. Leave empty for CallYourCode.'
+    },
+    nameLabel,
+    nameSave
+  );
+
   let rebuildToolbarSettings: () => void = () => {};
   const toolbarVisibility = h('div', 'cyc-toolbar-visibility');
   const connectedToolbarEngines = (): {engineKey: string | null; label: string}[] => {
@@ -711,6 +774,7 @@ export function createSettingsPane(deps: SettingsPaneDeps) {
     return list;
   };
   rebuildToolbarSettings = () => {
+    refreshName();
     const engines = connectedToolbarEngines();
     const withHostName = engines.length > 1;
     const sections: HTMLElement[] = [];
@@ -738,6 +802,15 @@ export function createSettingsPane(deps: SettingsPaneDeps) {
     toolbarVisibility.replaceChildren(...sections);
   };
   rebuildToolbarSettings();
+  let toolbarHostLabels = JSON.stringify(connectedToolbarEngines());
+  deps.onTeardown(
+    engine.subscribe(() => {
+      const labels = JSON.stringify(connectedToolbarEngines());
+      if (labels === toolbarHostLabels) return;
+      toolbarHostLabels = labels;
+      rebuildToolbarSettings();
+    })
+  );
 
   const deviceThemeRow = srow({
     icon: 'phone',
@@ -978,7 +1051,14 @@ export function createSettingsPane(deps: SettingsPaneDeps) {
 
   const settingsScroll = scrollSurface();
   settingsScroll.classList.add('relative!', 'flex-auto');
-  settingsScroll.append(thisDeviceSection, enginesSection, helpSection, tipsSection, logoutSection);
+  settingsScroll.append(
+    nameSection,
+    thisDeviceSection,
+    enginesSection,
+    helpSection,
+    tipsSection,
+    logoutSection
+  );
   settingsPane.append(settingsHeader, settingsScroll, ...subPageEls);
 
   return {

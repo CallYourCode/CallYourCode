@@ -344,7 +344,7 @@ export type EngineEvents = {
 
   identityChanged(user: string, host: string): void;
 
-  host(user: string, host: string): void;
+  host(user: string, host: string, name?: string): void;
 
   voiceHealth(healthy: boolean): void;
 

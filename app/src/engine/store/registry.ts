@@ -14,6 +14,7 @@ export type Conn = {
   user: string | null;
   host: string | null;
   hostname: string;
+  name?: string;
 
   tabs: EngineTab[];
 
@@ -36,6 +37,7 @@ export const conns: Conn[] = engineUrls().map((url) => {
     user: seed?.user ?? null,
     host: seed?.host ?? null,
     hostname: hostnameOf(url),
+    name: seed?.name ?? '',
     tabs: [],
     plugins: [],
     voiceHealthy: true,
