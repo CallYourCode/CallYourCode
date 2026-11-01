@@ -54,8 +54,9 @@ a:hover { text-decoration: underline; }
 .site-nav a { color: var(--muted); padding: 6px 10px; border-radius: 6px; }
 .site-nav a:hover { color: var(--ink); text-decoration: none; }
 .theme-toggle {
+  display: inline-flex; align-items: center; justify-content: center;
   border: 1px solid var(--line); background: var(--panel); color: var(--muted);
-  border-radius: 6px; padding: 6px 11px;
+  border-radius: 6px; padding: 6px 8px;
   font-family: "IBM Plex Mono", monospace; font-size: 12px; cursor: pointer;
 }
 /* type */
@@ -96,7 +97,7 @@ h2.section-title { margin: 0; font-size: 32px; line-height: 1.12; font-weight: 7
   .brand .name { display: none; }
   .site-nav { gap: 1px; }
   .site-nav a { padding: 6px 7px; }
-  .theme-toggle { padding: 6px 9px; }
+  .theme-toggle { padding: 6px 7px; }
 }
 @media (max-width: 900px) {
   .hero .shot.duo { padding-block: 9% 9%; }
@@ -275,3 +276,6 @@ article[hidden] { display: none; }
 .install code::-webkit-scrollbar, .cta .install-dark code::-webkit-scrollbar { height: 4px; }
 .install code::-webkit-scrollbar-track, .cta .install-dark code::-webkit-scrollbar-track { background: transparent; }
 .install code::-webkit-scrollbar-thumb, .cta .install-dark code::-webkit-scrollbar-thumb { background: rgba(128,128,128,0.35); border-radius: 2px; }
+
+.theme-toggle svg { display: block; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.theme-toggle:hover { color: var(--ink); }
