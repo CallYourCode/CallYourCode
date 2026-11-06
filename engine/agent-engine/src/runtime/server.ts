@@ -80,7 +80,7 @@ import { mediaRoutes } from "../routes/media.ts";
 import { chatRoutes } from "../routes/chat.ts";
 import { sessionOpsRoutes } from "../routes/session-ops.ts";
 import { pluginRoutes } from "../routes/plugin.ts";
-import { transferRoutes, startTransferSweeper } from "../routes/transfer.ts";
+import { transferRoutes, startTransferSweeper, stagedUploadIds } from "../routes/transfer.ts";
 import { makeReconcile } from "../sessions/reconcile.ts";
 import { startAutoRestore } from "../sessions/auto-restore.ts";
 import { initMcp, agentInfo } from "./mcp.ts";
@@ -256,6 +256,7 @@ const uploads = await makeUploads({
   blobOwner: () => blobOwner,
   agentIdFor: (id) => agentIdFor(id),
   referencedIds: () => referencedUploads(),
+  pendingIds: () => stagedUploadIds(),
   log: (e, f) => LOG.line(e, f),
 });
 const mintedUploads = uploads.minted;
@@ -1417,8 +1418,14 @@ const ROUTE_GROUPS: RouteGroup[] = [
 ];
 
 /* Lane A resumable transfers: sweep chunk dirs older than 7 days, now and
- * daily. The chunk store is under the datadir and nothing else touches it. */
-startTransferSweeper((e, f) => LOG.line(e, f));
+ * daily. The chunk store is under the datadir and nothing else touches it. A
+ * swept dir takes its staged.json hold with it, so an upload whose message
+ * never came is debris from then on: trim staging at once rather than waiting
+ * for the next upload or boot. */
+startTransferSweeper((e, f) => {
+  LOG.line(e, f);
+  if (e === "transfer.swept") void uploads.trimUploads("transfer-expired").catch(() => {});
+});
 
 /* BOOT REAP of orphaned terminal bridges, BEFORE initFrames wires the hub and a
  * viewer can open. A previous engine life that was SIGKILLed (or died before its

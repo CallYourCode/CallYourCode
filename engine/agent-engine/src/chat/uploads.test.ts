@@ -78,6 +78,7 @@ beforeAll(async () => {
      * be proving adoption against a path the engine cannot build. */
     agentIdFor: () => "ag-uploads-test",
     referencedIds: () => referenced,
+    pendingIds: async () => new Set(), // no transfers here: direct POSTs only
     log: () => {},
   });
   http = serveRoutes({ groups: [mediaRoutes], ctx: { uploads: uploads! } });

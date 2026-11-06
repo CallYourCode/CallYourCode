@@ -22,11 +22,11 @@
 import type { RoutesCtx } from "./ctx.ts";
 import { CHUNK } from "../transport/tunnel.ts";
 import { UPLOAD_BODY_MAX_BYTES, readBodyCapped, readJsonCapped } from "../storage/body-limits.ts";
-import { UPLOAD_MAX } from "../chat/uploads.ts";
+import { UPLOAD_MAX, callerRecordsUpload } from "../chat/uploads.ts";
 import { cleanDuration } from "../chat/chatmsg.ts";
 import { json, markSealedTunnel, requireOwner } from "../transport/httpx.ts";
 import { transfersDir } from "../storage/datadir.ts";
-import { mkdirPrivate, writePrivate } from "../../../shared/runfiles.ts";
+import { mkdirPrivate, writeAtomicPrivate, writePrivate } from "../../../shared/runfiles.ts";
 import { readdir, rename, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -160,6 +160,66 @@ async function readFinished(id: string): Promise<FinishedRecord | null> {
   }
 }
 
+/* THE HOLD ON STAGING. Every uploadId this transfer handed to /upload, kept in
+ * the transfer's own dir, so the staged file is PENDING (never trimmed, see
+ * chat/uploads.ts UPLOAD_KEEP) for exactly as long as the transfer exists: the
+ * message it was uploaded for is sent only after all of its attachments have
+ * finished, and until then nothing but this record says the file is wanted. It
+ * is on disk, so it survives a restart; it is per transfer dir, so devices and
+ * chats cannot release each other's; it is written before the chunks go, so
+ * there is no moment after a finish at which the file is unrecorded; and it
+ * goes with the dir when TRANSFER_TTL_MS sweeps it, which is when an upload
+ * whose message never came becomes debris. A begin under a new cid and a
+ * DELETE clear the dir but KEEP this file: an earlier message carrying the
+ * same bytes may still be waiting to send its copy. */
+const STAGED = "staged.json";
+
+function stagedPath(id: string): string {
+  return join(dirOf(id), STAGED);
+}
+
+async function readStaged(id: string): Promise<string[]> {
+  try {
+    const j = await Bun.file(stagedPath(id)).json();
+    return Array.isArray(j) ? j.filter((v): v is string => typeof v === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Every uploadId any transfer still on disk handed to /upload: the pending set
+ *  the staging trim spares. Throws only when the transfers dir itself cannot be
+ *  read for a reason other than its absence (the trim then removes nothing). */
+export async function stagedUploadIds(): Promise<Set<string>> {
+  const out = new Set<string>();
+  let ids: string[];
+  try {
+    ids = await readdir(transfersDir());
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return out; // nothing ever transferred
+    throw e;
+  }
+  for (const id of ids) for (const u of await readStaged(id)) out.add(u);
+  return out;
+}
+
+/** Empty a transfer dir, keeping its staged.json hold; a dir with no hold to
+ *  keep is removed outright. */
+async function clearKeepingStaged(id: string): Promise<void> {
+  let names: string[];
+  try {
+    names = await readdir(dirOf(id));
+  } catch {
+    return;
+  }
+  if (!names.includes(STAGED)) {
+    await rm(dirOf(id), { recursive: true, force: true });
+    return;
+  }
+  await Promise.all(names.filter((n) => n !== STAGED)
+    .map((n) => rm(join(dirOf(id), n), { recursive: true, force: true })));
+}
+
 /** Marks the reply as the fronted route's own (verbatim), so the app can tell a
  *  definitive refusal by /upload or /user-audio (gone) from a transfer-route
  *  status that only means "try again" (401/403/429 from the tunnel or owner
@@ -262,6 +322,8 @@ async function finishTransfer(ctx: RoutesCtx, id: string, server: import("bun").
     body: Bun.file(assembled),
   });
   markSealedTunnel(subReq);
+  // /upload keeps its in-memory hold on the file until staged.json names it
+  if (meta.kind === "upload") callerRecordsUpload(subReq);
   let res: Response;
   try {
     res = await ctx.routeRequest(subReq, server);
@@ -276,6 +338,28 @@ async function finishTransfer(ctx: RoutesCtx, id: string, server: import("bun").
   res.headers.forEach((v, k) => { resHeaders[k] = v; });
 
   if (res.ok) {
+    // The hold first, before anything that could lose this upload: the staged
+    // file is named in staged.json, then /upload's in-memory hold is released.
+    // A record that cannot be written keeps the in-memory hold (until this
+    // process exits) rather than leaving the file unheld.
+    if (meta.kind === "upload") {
+      let uploadId = "";
+      try {
+        const j = JSON.parse(new TextDecoder().decode(bodyBytes));
+        if (typeof j?.uploadId === "string") uploadId = j.uploadId;
+      } catch { /* not the /upload reply shape: nothing to hold */ }
+      if (uploadId) {
+        try {
+          const ids = await readStaged(id);
+          if (!ids.includes(uploadId)) ids.push(uploadId);
+          await writeAtomicPrivate(stagedPath(id), JSON.stringify(ids));
+          ctx.uploads.holding.delete(uploadId);
+        } catch (e) {
+          ctx.log("transfer.finish.hold-unrecorded", { id, uploadId, err: String(e),
+            why: "staged.json could not be written; the upload stays held in memory until restart" });
+        }
+      }
+    }
     // The fronted route has the bytes now: the chunks and the assembled copy
     // are dead weight and go. meta.json stays, with the reply cached beside it
     // in finished.json, so a repeat finish returns this same reply (one msgId,
@@ -343,7 +427,7 @@ export async function transferRoutes(ctx: RoutesCtx, req: Request, url: URL, pat
      * returns the reply already minted. */
     const prior = await readFinished(id);
     if (prior && prior.cid !== cid) {
-      await rm(dirOf(id), { recursive: true, force: true });
+      await clearKeepingStaged(id);
       ctx.log("transfer.begin.fresh", { id, kind, sessionId, cid, priorCid: prior.cid,
         why: "same bytes under a new cid: the finished reply cached for the old cid is dropped" });
     }
@@ -417,7 +501,8 @@ export async function transferRoutes(ctx: RoutesCtx, req: Request, url: URL, pat
     if (req.method === "DELETE") {
       const denied = await requireOwner(req, server);
       if (denied) return denied;
-      await rm(dirOf(id), { recursive: true, force: true });
+      // staged.json stays (see STAGED): the dir then expires on its own mtime
+      await clearKeepingStaged(id);
       ctx.log("transfer.deleted", { id, why: "the app walked away from this transfer" });
       return json({ ok: true });
     }

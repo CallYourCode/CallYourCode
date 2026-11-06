@@ -12,7 +12,7 @@ import { test, expect, beforeAll, afterAll } from "bun:test";
 import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 
-import { transferRoutes, sweepTransfers, TRANSFER_TTL_MS } from "./transfer.ts";
+import { transferRoutes, sweepTransfers, stagedUploadIds, TRANSFER_TTL_MS } from "./transfer.ts";
 import { mediaRoutes } from "./media.ts";
 import { CHUNK } from "../transport/tunnel.ts";
 import { UPLOAD_MAX, makeUploads } from "../chat/uploads.ts";
@@ -79,6 +79,7 @@ beforeAll(async () => {
     blobOwner: () => new Map(),
     agentIdFor: () => { throw new Error("no session in this test"); },
     referencedIds: () => new Set(),
+    pendingIds: () => stagedUploadIds(),
     log: () => {},
   });
   http = serveRoutes({ groups: [transferRoutes, mediaRoutes], ctx: { uploads } });
@@ -356,8 +357,10 @@ test("a finished upload transfer produces the same response as a direct /upload 
   expect(sha256hex(viaXfer)).toBe(sha256);
   expect(sha256hex(viaDirect)).toBe(sha256);
   expect(fin.headers.get("x-cyc-fronted")).toBe("1");
-  // chunks + assembled copy gone; meta.json + finished.json kept for a repeat finish
-  expect((await readdir(join(transfersDir(), id))).sort()).toEqual(["finished.json", "meta.json"]);
+  // chunks + assembled copy gone; meta.json + finished.json kept for a repeat finish,
+  // and staged.json names the upload this transfer produced (the staging hold)
+  expect((await readdir(join(transfersDir(), id))).sort()).toEqual(["finished.json", "meta.json", "staged.json"]);
+  expect(await Bun.file(join(transfersDir(), id, "staged.json")).json()).toEqual([fj.uploadId]);
 });
 
 test("begin ignores a garbage durationS and finish sends no x-duration-s for it", async () => {
@@ -547,4 +550,116 @@ test("/upload writes the body to disk as it arrives instead of buffering it whol
   expect(Bun.file(j.path).size).toBe(2 * part.byteLength);
   const { stat } = await import("node:fs/promises");
   expect((await stat(j.path)).mode & 0o777).toBe(0o600);
+});
+
+/* THE STAGING HOLD, end to end over the real routes and the real trim. Three
+ * attachments of one unsent message finish one after another; their staged
+ * files are then grown SPARSE to 900 MiB each (2.6 GiB logical, nothing
+ * written), far past the 256 MiB debris budget. The trim must keep every one:
+ * the records that hold them are the transfers' own staged.json files. */
+async function finishUpload(sessionId: string, cid: string, fill: number, name: string) {
+  const bytes = randomBytes(CHUNK + 50 + fill);
+  bytes[0] = fill & 0xff;
+  bytes[1] = (fill >> 8) & 0xff;
+  const b = await begin({ kind: "upload", sessionId, size: bytes.byteLength, mime: "video/quicktime",
+    name, sha256: sha256hex(bytes), cid });
+  const { id } = (await b.json()) as { id: string };
+  await putChunk(id, 0, bytes.subarray(0, CHUNK));
+  await putChunk(id, 1, bytes.subarray(CHUNK));
+  const fin = await http.fetch(`/transfer/${id}/finish`, { method: "POST" });
+  expect(fin.status).toBe(200);
+  const j = (await fin.json()) as { uploadId: string; path: string };
+  return { id, ...j, bytes };
+}
+
+async function growSparse(path: string, size: number) {
+  const { truncate } = await import("node:fs/promises");
+  await truncate(path, size);
+}
+
+test("a pending message's attachments past 2 GiB all survive the trims; restart keeps the hold; expiry ends it", async () => {
+  const MiB = 1024 * 1024;
+  const staging = join(process.env.CYC_DATA_DIR!, "staging-uploads");
+  const files = [];
+  for (let i = 0; i < 3; i++) {
+    const f = await finishUpload(SID + "-hold", "c-hold", 1000 + i, `hold${i}.mov`);
+    await growSparse(f.path, 900 * MiB);
+    files.push(f);
+    await http.ctx.uploads!.trimUploads("upload"); // what each next /upload does after its write
+  }
+  // none is in hand any more: each finish released its in-memory hold once staged.json named it
+  for (const f of files) expect(http.ctx.uploads!.holding.has(f.uploadId)).toBe(false);
+  const left = await readdir(staging);
+  for (const f of files) expect(left, "an attachment of the unsent message was trimmed").toContain(f.path.split("/").pop());
+
+  // a restart: a fresh store over the same dirs reads the same records off disk
+  const again = await makeUploads({ stagingDir: staging + "/", blobOwner: () => new Map(),
+    agentIdFor: () => "x", referencedIds: () => new Set(), pendingIds: () => stagedUploadIds(), log: () => {} });
+  await again.trimUploads("startup");
+  for (const f of files) expect(await Bun.file(f.path).exists()).toBe(true);
+
+  // the message never came: the transfers expire, and then the files are debris
+  for (const f of files) {
+    const mp = join(transfersDir(), f.id, "meta.json");
+    const meta = await Bun.file(mp).json();
+    meta.createdAt = Date.now() - TRANSFER_TTL_MS - 60_000;
+    await writePrivate(mp, JSON.stringify(meta));
+  }
+  expect(await sweepTransfers(Date.now())).toBeGreaterThanOrEqual(3);
+  await again.trimUploads("transfer-expired");
+  for (const f of files) expect(await Bun.file(f.path).exists(), "an expired upload outlived its transfer").toBe(false);
+});
+
+test("two chats finishing big uploads at once cannot trim each other's files", async () => {
+  const MiB = 1024 * 1024;
+  const [a, b] = await Promise.all([
+    finishUpload(SID + "-chatA", "c-chatA", 2001, "a.mov"),
+    finishUpload(SID + "-chatB", "c-chatB", 2002, "b.mov"),
+  ]);
+  await growSparse(a.path, 1024 * MiB);
+  await growSparse(b.path, 1024 * MiB);
+  await Promise.all([http.ctx.uploads!.trimUploads("upload"), http.ctx.uploads!.trimUploads("upload")]);
+  expect(await Bun.file(a.path).exists()).toBe(true);
+  expect(await Bun.file(b.path).exists()).toBe(true);
+  for (const f of [a, b]) await http.fetch(`/transfer/${f.id}`, { method: "DELETE" });
+});
+
+test("same bytes under a new cid, and a DELETE, keep the earlier message's hold", async () => {
+  /* Message 1 finished but is not sent yet; message 2 carries identical bytes in
+   * the same chat (same transfer id) and begins fresh, then is discarded. Message
+   * 1's staged copy must stay held through both. */
+  const one = await finishUpload(SID + "-same", "c-same-1", 3001, "same.mov");
+  const b = await begin({ kind: "upload", sessionId: SID + "-same", size: one.bytes.byteLength,
+    mime: "video/quicktime", name: "same.mov", sha256: sha256hex(one.bytes), cid: "c-same-2" });
+  const { id, have } = (await b.json()) as { id: string; have: number[] };
+  expect(id).toBe(one.id);
+  expect(have).toEqual([]); // a fresh transfer for message 2
+  expect((await stagedUploadIds()).has(one.uploadId)).toBe(true);
+  await http.fetch(`/transfer/${id}`, { method: "DELETE" });
+  expect((await http.get(`/transfer/${id}`)).status).toBe(404);
+  expect((await stagedUploadIds()).has(one.uploadId), "a DELETE released another message's upload").toBe(true);
+  await growSparse(one.path, 1024 * 1024 * 1024);
+  await http.ctx.uploads!.trimUploads("upload");
+  expect(await Bun.file(one.path).exists()).toBe(true);
+});
+
+test("/upload handed back to a transfer finish stays in hand until the caller records it", async () => {
+  const { callerRecordsUpload } = await import("../chat/uploads.ts");
+  const handoff = new Request("http://127.0.0.1/upload", { method: "POST",
+    headers: { "content-type": "application/octet-stream", "x-filename": "handoff.bin" }, body: randomBytes(64) });
+  markSealedTunnel(handoff);
+  callerRecordsUpload(handoff);
+  const r = await http.ctx.routeRequest(handoff, { requestIP: () => null } as unknown as import("bun").Server);
+  const { uploadId, path } = (await r.json()) as { uploadId: string; path: string };
+  expect(http.ctx.uploads!.holding.has(uploadId), "released before the caller recorded it").toBe(true);
+  await growSparse(path, 1024 * 1024 * 1024);
+  await http.ctx.uploads!.trimUploads("another upload");
+  expect(await Bun.file(path).exists()).toBe(true);
+  http.ctx.uploads!.holding.delete(uploadId);
+
+  // a direct POST is held only through its own trim, then it is ordinary staging
+  const direct = await http.fetch("/upload", { method: "POST", body: randomBytes(64) as unknown as BodyInit,
+    headers: { "content-type": "application/octet-stream", "x-filename": "direct.bin" } });
+  const dj = (await direct.json()) as { uploadId: string };
+  await until(() => !http.ctx.uploads!.holding.has(dj.uploadId), { what: "the direct upload's hold to end" });
 });

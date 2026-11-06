@@ -104,7 +104,8 @@ export async function readBodyCapped(req: Request, maxBytes: number): Promise<Ca
 
 /** The body streamed into a NEW file at `path` (created 0600, never an
  *  existing one), one arriving chunk at a time, so nothing near the cap is
- *  ever held in memory. The value is the byte count written. Over the cap (the
+ *  ever held in memory. The value is the byte count the file took (a short
+ *  write is resumed until the whole chunk is in). Over the cap (the
  *  declared length, or the count passing it mid-stream) the read stops, the
  *  partial file is removed, and the 413 is returned; a write that throws
  *  removes the partial file too and rethrows. */
@@ -129,8 +130,16 @@ export async function writeBodyCapped(req: Request, maxBytes: number, path: stri
           await reader.cancel().catch(() => {});
           return { ok: false, response: bodyTooLarge(maxBytes) };
         }
-        await fh.write(value);
-        n += value.byteLength;
+        /* A write may take fewer bytes than it was given (a positional write
+         * is not obliged to finish): loop on the remainder, count only what
+         * the file actually took, and treat a write that takes nothing as a
+         * failure rather than spinning. */
+        for (let off = 0; off < value.byteLength;) {
+          const { bytesWritten } = await fh.write(value, off, value.byteLength - off);
+          if (!(bytesWritten > 0)) throw new Error("short write: the file took no bytes");
+          off += bytesWritten;
+          n += bytesWritten;
+        }
       }
     }
     await fh.close();

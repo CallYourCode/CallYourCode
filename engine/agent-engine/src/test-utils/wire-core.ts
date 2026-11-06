@@ -56,6 +56,7 @@ import type { PluginDecl } from "../plugins/platform/spec.ts";
 import { dataDir, ensureBaseTree, keysFile, stagingUploadsDir } from "../storage/datadir.ts";
 import { repairRunTree } from "../../../shared/runfiles.ts";
 import { makeUploads, type Uploads } from "../chat/uploads.ts";
+import { stagedUploadIds } from "../routes/transfer.ts";
 import { groupingFrom, type Grouping } from "../sessions/tabs.ts";
 import { titleOf } from "../sessions/title.ts";
 import { makeReconcile, resetReconcileForTest as resetReconcile } from "../sessions/reconcile.ts";
@@ -614,6 +615,7 @@ export async function wireCore(initial: WireCoreOpts = {}): Promise<WireCore> {
       blobOwner: () => blobOwner,
       agentIdFor: (id) => agentIdFor(id),
       referencedIds: () => referencedUploads(),
+      pendingIds: () => stagedUploadIds(),
       log: (e, f) => log(e, f),
     });
     const mintedUploads = uploads.minted;

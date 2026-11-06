@@ -13,7 +13,7 @@ import { newCid, safeCid } from "../../../shared/logbook.ts";
 import { FILE_MODE, mkdirPrivate, mkdirPrivateSync, writePrivate } from "../../../shared/runfiles.ts";
 import { docDirsOf, photoDirFor, photoOf, photoRecOf, sessions, setPhotoRec, thumbDirFor, type PhotoRec } from "../sessions/session-state.ts";
 import { broadcastSessions } from "../sessions/sessions-frame.ts";
-import { UPLOAD_MAX } from "../chat/uploads.ts";
+import { UPLOAD_MAX, isRecordedByCaller } from "../chat/uploads.ts";
 import { chmod, unlink } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -93,6 +93,14 @@ export async function mediaRoutes(ctx: RoutesCtx, req: Request, url: URL, path: 
 
   // Attachments from the page: images and arbitrary files. Kept on disk and
   // handed to the session as a real path, so the agent can just read it.
+  //
+  // TWO WAYS IN, two ceilings. The app sends every attachment as a resumable
+  // transfer whose finish hands the assembled file here in process: that path
+  // is bounded by UPLOAD_MAX (1 GiB) alone. A DIRECT POST (the legacy one-shot
+  // client.uploadFile, which the composer no longer calls) is also bounded by
+  // its transport before it gets here: the sealed tunnel spools it and refuses
+  // past UPLOAD_BODY_MAX_BYTES (300 MB, tunnel-glue.ts), and the loopback
+  // listener's maxRequestBodySize is 320 MiB (server.ts).
   if (path === "/upload" && req.method === "POST") {
     const denied = await requireOwner(req, server);
     if (denied) return denied;
@@ -105,19 +113,37 @@ export async function mediaRoutes(ctx: RoutesCtx, req: Request, url: URL, path: 
     /* STREAMED TO ITS FILE, never buffered: an attachment may be 1 GiB, and
      * holding it (plus the one-array copy a buffered read makes) would be two
      * gigabytes of engine heap. Over the cap, the partial file is removed and
-     * no uploadId is handed out. */
-    const got = await writeBodyCapped(req, UPLOAD_MAX, stored);
-    if (!got.ok) return got.response;
+     * no uploadId is handed out.
+     *
+     * IN HAND from the first byte (uploads.holding): a trim run by another
+     * upload while this one streams must not unlink a file still being
+     * written. A transfer finish (isRecordedByCaller) keeps the hold until it
+     * has written the uploadId into its own staged.json and releases it there;
+     * a direct POST keeps it through its own trim and then becomes ordinary
+     * staging, bounded by the debris caps, as before the transfer existed. */
+    const recorded = isRecordedByCaller(req);
+    ctx.uploads.holding.add(uploadId);
+    let got: Awaited<ReturnType<typeof writeBodyCapped>>;
+    try {
+      got = await writeBodyCapped(req, UPLOAD_MAX, stored);
+    } catch (e) {
+      ctx.uploads.holding.delete(uploadId);
+      throw e;
+    }
+    if (!got.ok) {
+      ctx.uploads.holding.delete(uploadId);
+      return got.response;
+    }
     const size = got.value;
     if (size === 0) {
       await unlink(stored).catch(() => {});
+      ctx.uploads.holding.delete(uploadId);
       return json({ error: "empty body" }, 400);
     }
     ctx.uploads.minted.add(uploadId);
-    // after the write, and not awaited: the answer is what the page is waiting
-    // on, and this file is the newest, inside UPLOAD_KEEP_BYTES (two of the
-    // largest attachment) by construction, so the sweep cannot touch it
-    void ctx.uploads.trimUploads("upload");
+    // after the write, and not awaited: the answer is what the page is waiting on
+    const trimmed = ctx.uploads.trimUploads("upload").catch(() => {});
+    if (!recorded) void trimmed.then(() => ctx.uploads.holding.delete(uploadId));
     /* HOW LONG THE RECORDING IS, minted here with the file rather than taken
      * on trust later.
      *

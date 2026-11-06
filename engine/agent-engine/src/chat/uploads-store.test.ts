@@ -37,7 +37,8 @@ type Store = { u: Uploads; staging: string; logged: string[]; owner: Map<string,
 
 /** One store, in a staging dir and under an agent id nobody else in this file
  *  uses, so the tests can share one CYC_DATA_DIR without sharing state. */
-async function store(name: string, referenced: string[] = []): Promise<Store> {
+async function store(name: string, referenced: string[] = [],
+  pending: () => Promise<Set<string>> = async () => new Set()): Promise<Store> {
   const staging = join(base, name, "staging", "uploads") + "/";
   const owner = new Map<string, string>();
   const logged: string[] = [];
@@ -47,6 +48,7 @@ async function store(name: string, referenced: string[] = []): Promise<Store> {
     blobOwner: () => owner,
     agentIdFor: () => agentId,
     referencedIds: () => new Set(referenced),
+    pendingIds: pending,
     log: (e) => logged.push(e),
   });
   return { u, staging, logged, owner, agentId };
@@ -290,34 +292,81 @@ test("a referenced file still COUNTS toward the cap, it is just never deleted", 
   expect(left.length).toBe(200);
 });
 
-test("trim never takes a just-finished 1 GiB attachment, nor its sibling still waiting on the send", async () => {
-  /* The caps bound DEBRIS (staged and never sent), and the file /upload has just
-   * written is not debris: its message is about to name it. Newest first, a
-   * 1 GiB attachment alone was over a 256 MiB byte budget and went before the
-   * send that needed it. The files are SPARSE (truncate), so their logical
-   * sizes are real to stat() and no gigabyte is ever written. */
-  const { u, staging } = await store("trimbig");
+/* ONE MESSAGE'S ATTACHMENTS, written one after another, each write followed by
+ * its own trim exactly as /upload does. The message is sent only once all of
+ * them have finished, so until then none is referenced: each is PENDING (its
+ * transfer's staged.json names it). Before the hold, 900 MiB x 3 and
+ * 1 GiB + 1 GiB + 10 KiB both lost file 1 to the third trim (staging [f2, f3]).
+ * SPARSE files (truncate): their logical sizes are real to stat(), and no
+ * gigabyte is ever written. */
+const MiB = 1024 * 1024;
+const fileId = (i: number) => `${String(i).padStart(8, "0")}-5555-4555-8555-555555555555`;
+
+async function sendOneMessage(tag: string, sizes: number[]) {
+  const pending = new Set<string>();
+  const { u, staging } = await store(tag, [], async () => new Set(pending));
   const { truncate } = await import("node:fs/promises");
-  const GiB = 1024 * 1024 * 1024; // the attachment cap, UPLOAD_MAX
-  const big = join(staging, `${ID_A}-IMG_0502.mov`);
-  const sibling = join(staging, `${ID_B}-IMG_0503.mov`);
-  const debris = join(staging, `${ID_C}-old.bin`);
+  // old debris from a message that never came, past the 256 MiB debris budget
+  const debris = join(staging, `${ID_C}-abandoned.bin`);
   await writeFile(debris, "x");
-  await truncate(debris, 300 * 1024 * 1024);
-  await utimes(debris, new Date(1000), new Date(1000)); // oldest
-  await writeFile(sibling, "x");
-  await truncate(sibling, GiB);
-  await utimes(sibling, new Date(2000), new Date(2000));
-  await writeFile(big, "x");
-  await truncate(big, GiB); // newest
-  await u.trimUploads("upload");
-  const left = await readdir(staging);
-  expect(left, "the just-finished max-size attachment was trimmed").toContain(`${ID_A}-IMG_0502.mov`);
-  expect(left, "its max-size sibling of the same message was trimmed").toContain(`${ID_B}-IMG_0503.mov`);
-  // the byte cap still bounds real debris: the old 300 MiB file past it goes
-  expect(left).not.toContain(`${ID_C}-old.bin`);
-  expect(UPLOAD_MAX).toBe(GiB);
-  expect(UPLOAD_KEEP_BYTES).toBeGreaterThanOrEqual(2 * UPLOAD_MAX);
+  await truncate(debris, 300 * MiB);
+  await utimes(debris, new Date(1000), new Date(1000));
+  const names: string[] = [];
+  for (let i = 0; i < sizes.length; i++) {
+    const name = `${fileId(i + 1)}-f${i + 1}.mov`;
+    await writeFile(join(staging, name), "x");
+    await truncate(join(staging, name), sizes[i]);
+    await utimes(join(staging, name), new Date(2000 + i * 1000), new Date(2000 + i * 1000)); // newer each time
+    pending.add(fileId(i + 1)); // the finish recorded it in its transfer's staged.json
+    await u.trimUploads("upload");
+    names.push(name);
+  }
+  return { u, staging, names, pending };
+}
+
+for (const [label, sizes] of [
+  ["900 MiB x 3", [900 * MiB, 900 * MiB, 900 * MiB]],
+  ["1 GiB + 1 GiB + 10 KiB", [1024 * MiB, 1024 * MiB, 10 * 1024]],
+] as const) {
+  test(`one pending message of ${label}: no attachment is trimmed before the send; old debris still goes`, async () => {
+    const { staging, names } = await sendOneMessage(label.replace(/\W+/g, ""), [...sizes]);
+    const left = (await readdir(staging)).sort();
+    expect(left, "an attachment of the unsent message was trimmed").toEqual([...names].sort());
+    expect(left).not.toContain(`${ID_C}-abandoned.bin`);
+  });
+}
+
+test("a pending upload whose transfer has expired is debris: the next trim takes it", async () => {
+  const { u, staging, names, pending } = await sendOneMessage("expired", [900 * MiB, 900 * MiB]);
+  expect((await readdir(staging)).sort()).toEqual([...names].sort());
+  pending.clear(); // the sweeper removed both transfer dirs (their TTL ran out), and the message never came
+  await u.trimUploads("transfer-expired");
+  // newest first: f2 alone is over the 256 MiB debris budget, so both go
+  expect(await readdir(staging)).toEqual([]);
+  expect(UPLOAD_KEEP_BYTES).toBe(256 * MiB); // the debris budget is the original one, not raised
+  expect(UPLOAD_MAX).toBe(1024 * MiB);
+});
+
+test("a file being written is in hand: a concurrent trim never unlinks it, and it is debris once released", async () => {
+  const { u, staging } = await store("inhand");
+  const { truncate } = await import("node:fs/promises");
+  const name = `${ID_A}-streaming.mov`;
+  await writeFile(join(staging, name), "x");
+  await truncate(join(staging, name), 700 * MiB); // over the debris budget on its own
+  u.holding.add(ID_A); // /upload holds it from its first byte
+  await u.trimUploads("another upload");
+  expect(await readdir(staging)).toEqual([name]);
+  u.holding.delete(ID_A); // a direct POST, past its own trim: ordinary staging now
+  await u.trimUploads("another upload");
+  expect(await readdir(staging)).toEqual([]);
+});
+
+test("pending records that cannot be read: the trim removes nothing at all", async () => {
+  const { u, staging, logged } = await store("unknown", [], async () => { throw new Error("EIO"); });
+  for (let i = 0; i < UPLOAD_KEEP + 5; i++) await writeFile(join(staging, `${fileId(i)}-d.txt`), "x");
+  await u.trimUploads("test");
+  expect((await readdir(staging)).length).toBe(UPLOAD_KEEP + 5);
+  expect(logged).toContain("upload.trim-skipped");
 });
 
 test("trim on a store whose dir has gone returns quietly", async () => {
