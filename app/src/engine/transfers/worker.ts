@@ -952,7 +952,14 @@ export function __resetForTest(): void {
   hydration = null;
 }
 
-// The transfer rows a session's in-flight sends reference, re-exported so the
-// clipVault sweeper (holding) never evicts bytes a live transfer still needs.
-export {heldKeys} from './rows';
+// The vault keys a transfer still needs, so the clipVault sweeper (holding)
+// never evicts them: every live row, AND every key still being enqueued. An
+// enqueue parks the bytes first and writes the row only after the hash (seconds
+// for a large file); in between, a sibling attachment's park runs the vault's
+// cap sweep, and without this hold it evicted the first file's bytes.
+export function heldKeys(): Set<string> {
+  const held = rows.heldKeys();
+  for (const key of enqueuing.keys()) held.add(key);
+  return held;
+}
 export {get as rowOf, all as allRows} from './rows';
