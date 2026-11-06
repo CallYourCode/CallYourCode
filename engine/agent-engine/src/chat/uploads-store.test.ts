@@ -12,7 +12,7 @@
 import { expect, test, beforeAll, afterAll } from "bun:test";
 import { mkdir, readdir, symlink, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { makeUploads, uploadIdsOf, UPLOAD_KEEP, type Uploads } from "./uploads.ts";
+import { makeUploads, uploadIdsOf, UPLOAD_KEEP, UPLOAD_KEEP_BYTES, UPLOAD_MAX, type Uploads } from "./uploads.ts";
 import { tmpDir } from "../test-utils/tmp.ts";
 import type { ChatMsg, UploadRec } from "./chatmsg.ts";
 
@@ -288,6 +288,36 @@ test("a referenced file still COUNTS toward the cap, it is just never deleted", 
   const left = await readdir(staging);
   for (const id of referenced) expect(left).toContain(`${id}-d.txt`);
   expect(left.length).toBe(200);
+});
+
+test("trim never takes a just-finished 1 GiB attachment, nor its sibling still waiting on the send", async () => {
+  /* The caps bound DEBRIS (staged and never sent), and the file /upload has just
+   * written is not debris: its message is about to name it. Newest first, a
+   * 1 GiB attachment alone was over a 256 MiB byte budget and went before the
+   * send that needed it. The files are SPARSE (truncate), so their logical
+   * sizes are real to stat() and no gigabyte is ever written. */
+  const { u, staging } = await store("trimbig");
+  const { truncate } = await import("node:fs/promises");
+  const GiB = 1024 * 1024 * 1024; // the attachment cap, UPLOAD_MAX
+  const big = join(staging, `${ID_A}-IMG_0502.mov`);
+  const sibling = join(staging, `${ID_B}-IMG_0503.mov`);
+  const debris = join(staging, `${ID_C}-old.bin`);
+  await writeFile(debris, "x");
+  await truncate(debris, 300 * 1024 * 1024);
+  await utimes(debris, new Date(1000), new Date(1000)); // oldest
+  await writeFile(sibling, "x");
+  await truncate(sibling, GiB);
+  await utimes(sibling, new Date(2000), new Date(2000));
+  await writeFile(big, "x");
+  await truncate(big, GiB); // newest
+  await u.trimUploads("upload");
+  const left = await readdir(staging);
+  expect(left, "the just-finished max-size attachment was trimmed").toContain(`${ID_A}-IMG_0502.mov`);
+  expect(left, "its max-size sibling of the same message was trimmed").toContain(`${ID_B}-IMG_0503.mov`);
+  // the byte cap still bounds real debris: the old 300 MiB file past it goes
+  expect(left).not.toContain(`${ID_C}-old.bin`);
+  expect(UPLOAD_MAX).toBe(GiB);
+  expect(UPLOAD_KEEP_BYTES).toBeGreaterThanOrEqual(2 * UPLOAD_MAX);
 });
 
 test("trim on a store whose dir has gone returns quietly", async () => {

@@ -20,14 +20,25 @@ import { agentUploadsDir } from "../storage/datadir.ts";
 import { rootOf, resolveInRoot } from "../storage/files.ts";
 import { attachmentsOf, type ChatMsg, type UploadRec } from "./chatmsg.ts";
 
-export const UPLOAD_MAX = 50 * 1024 * 1024;
+/* The attachment ceiling: 1 GiB, the owner's call (2026-11-07), after a
+ * 120000794-byte phone video was refused at the old 50 MiB. /upload streams to
+ * disk (writeBodyCapped), so this bounds disk, never engine memory. */
+export const UPLOAD_MAX = 1024 * 1024 * 1024;
 
 /* Attachments were the one store with no bound at all. Same shape as the audio
- * cache: newest first, a count cap AND a byte cap, because one 50MB image is
+ * cache: newest first, a count cap AND a byte cap, because one large file is
  * under any count cap forever. The caps bound the DEBRIS (staged and never
- * sent); a referenced file is never deleted, whatever the caps say. */
+ * sent); a referenced file is never deleted, whatever the caps say.
+ *
+ * The byte cap is DERIVED from UPLOAD_MAX, not a number beside it. A file
+ * /upload has just written is not debris yet (its message is sent after every
+ * attachment of it has finished), and nothing here can tell it from debris but
+ * its place at the front of the newest-first walk. Two of the largest
+ * attachment fit, so the file just written and a sibling of the same message
+ * still waiting on the send are always inside the budget; at a fixed 256 MiB a
+ * 1 GiB attachment was over the cap alone and its own trim took it. */
 export const UPLOAD_KEEP = 200; // attachment files retained, newest first
-export const UPLOAD_KEEP_BYTES = 256 * 1024 * 1024;
+export const UPLOAD_KEEP_BYTES = 2 * UPLOAD_MAX;
 
 const UPLOAD_ID_RE = /^[0-9a-f-]{36}$/i;
 

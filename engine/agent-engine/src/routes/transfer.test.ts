@@ -19,8 +19,10 @@ import { UPLOAD_MAX, makeUploads } from "../chat/uploads.ts";
 import { transfersDir } from "../storage/datadir.ts";
 import { initClips, audioFromDisk, resetForTest as resetClips } from "../chat/clips.ts";
 import { writePrivate } from "../../../shared/runfiles.ts";
+import { markSealedTunnel } from "../transport/httpx.ts";
 import { serveRoutes, type ServedRoutes } from "../test-utils/serve-routes.ts";
 import { tmpDataDir } from "../test-utils/tmp.ts";
+import { until } from "../test-utils/wait.ts";
 
 let http: ServedRoutes;
 let dataRoot: string;
@@ -405,4 +407,144 @@ test("the sweeper removes chunk dirs older than 7 days and keeps fresh ones", as
   expect(removed).toBeGreaterThanOrEqual(1);
   expect(await Bun.file(join(transfersDir(), staleId, "meta.json")).exists()).toBe(false);
   expect(await Bun.file(join(transfersDir(), freshId, "meta.json")).exists()).toBe(true);
+});
+
+/* THE ATTACHMENT CEILING IS 1 GiB (owner's call, 2026-11-07), binary like
+ * every other cap here. Proven at begin, where the refusal happens before a
+ * byte moves, so none of these sizes is ever allocated: begin writes a
+ * meta.json and nothing else. The first size is the production refusal of
+ * 2026-11-06 23:57:56 IST (IMG_0502.mov, transfer.begin.too-large
+ * size=120000794 cap=52428800). */
+const GiB = 1024 * 1024 * 1024;
+
+async function beginStatus(kind: string, size: number, tag: string): Promise<{ status: number; body: Record<string, unknown> }> {
+  const r = await begin({ kind, sessionId: SID + "-cap-" + tag, size, mime: "video/quicktime",
+    name: "IMG_0502.mov", sha256: sha256hex(new TextEncoder().encode(tag)), cid: "c-cap-" + tag });
+  return { status: r.status, body: (await r.json()) as Record<string, unknown> };
+}
+
+test("attachment cap: the 120000794-byte IMG_0502.mov and exactly 1 GiB begin; 1 GiB + 1 is 413 with nothing stored", async () => {
+  const prod = await beginStatus("upload", 120000794, "prod");
+  expect(prod.status, "the production .mov must begin, not 413").toBe(200);
+  expect(UPLOAD_MAX).toBe(GiB);
+  const exact = await beginStatus("upload", GiB, "exact");
+  expect(exact.status, "exactly 1 GiB is legal: the cap is inclusive").toBe(200);
+  expect(exact.body.chunk).toBe(CHUNK);
+
+  const before = (await readdir(transfersDir())).sort();
+  const over = await beginStatus("upload", GiB + 1, "over");
+  expect(over.status).toBe(413);
+  expect(over.body).toEqual({ error: "too large", max: GiB });
+  // refused before storage: no transfer dir was made for it
+  expect((await readdir(transfersDir())).sort()).toEqual(before);
+
+  for (const b of [prod, exact]) {
+    await http.fetch(`/transfer/${b.body.id}`, { method: "DELETE" });
+  }
+});
+
+test("voice-note cap is unchanged: user-audio begins at 300 MiB and refuses 300 MiB + 1", async () => {
+  const MiB300 = 300 * 1024 * 1024;
+  const at = await beginStatus("user-audio", MiB300, "voice-at");
+  expect(at.status).toBe(200);
+  const over = await beginStatus("user-audio", MiB300 + 1, "voice-over");
+  expect(over.status).toBe(413);
+  expect(over.body).toEqual({ error: "too large", max: MiB300 });
+  await http.fetch(`/transfer/${at.body.id}`, { method: "DELETE" });
+});
+
+test("/upload refuses a declared length over 1 GiB before staging anything", async () => {
+  const staging = join(process.env.CYC_DATA_DIR!, "staging-uploads");
+  const before = (await readdir(staging)).sort();
+  const req = new Request("http://127.0.0.1/upload", { method: "POST",
+    headers: { "content-type": "video/quicktime", "content-length": String(GiB + 1), "x-filename": "big.mov" },
+    body: "x" });
+  markSealedTunnel(req);
+  const r = await http.ctx.routeRequest(req, { requestIP: () => null } as unknown as import("bun").Server);
+  expect(r.status).toBe(413);
+  expect(await r.json()).toEqual({ error: "body too large", max: GiB });
+  expect((await readdir(staging)).sort()).toEqual(before);
+});
+
+test("finish recounts the real bytes: a chunk grown on disk past its length is 422 and nothing is staged", async () => {
+  const bytes = randomBytes(CHUNK + 100);
+  const sha256 = sha256hex(bytes);
+  const b = await begin({ kind: "upload", sessionId: SID + "-grown", size: bytes.byteLength,
+    mime: "application/octet-stream", name: "grown.bin", sha256, cid: "c-grown" });
+  const { id } = (await b.json()) as { id: string };
+  await putChunk(id, 0, bytes.subarray(0, CHUNK));
+  await putChunk(id, 1, bytes.subarray(CHUNK));
+  // the last chunk on disk now carries one byte more than the declared size allows
+  const last = join(transfersDir(), id, "1");
+  const grown = new Uint8Array(101);
+  grown.set(bytes.subarray(CHUNK));
+  await Bun.write(last, grown);
+
+  const staging = join(process.env.CYC_DATA_DIR!, "staging-uploads");
+  const before = (await readdir(staging)).sort();
+  const fin = await http.fetch(`/transfer/${id}/finish`, { method: "POST" });
+  expect(fin.status).toBe(422);
+  expect(fin.headers.get("x-cyc-fronted")).toBeNull();
+  expect((await readdir(staging)).sort()).toEqual(before);
+  expect(await Bun.file(join(transfersDir(), id, ".assembled")).exists()).toBe(false);
+});
+
+test("two finishes racing for one transfer converge on ONE upload and the same reply", async () => {
+  /* The app's per-step deadline is 30 s; a big finish (assemble, verify, store)
+   * can outlast it, and the retry lands while the first finish is still
+   * running. Both must get the one upload, never two copies. */
+  const bytes = randomBytes(CHUNK * 3 + 17);
+  const sha256 = sha256hex(bytes);
+  const b = await begin({ kind: "upload", sessionId: SID + "-race", size: bytes.byteLength,
+    mime: "application/octet-stream", name: "race.bin", sha256, cid: "c-race" });
+  const { id } = (await b.json()) as { id: string };
+  for (let n = 0; n < 4; n++) {
+    await putChunk(id, n, bytes.subarray(n * CHUNK, Math.min((n + 1) * CHUNK, bytes.byteLength)));
+  }
+  const staging = join(process.env.CYC_DATA_DIR!, "staging-uploads");
+  const raced = async () => (await readdir(staging)).filter((n) => n.endsWith("-race.bin"));
+  expect(await raced()).toEqual([]);
+
+  const [a, c] = await Promise.all([
+    http.fetch(`/transfer/${id}/finish`, { method: "POST" }),
+    http.fetch(`/transfer/${id}/finish`, { method: "POST" }),
+  ]);
+  expect(a.status).toBe(200);
+  expect(c.status).toBe(200);
+  const ja = (await a.json()) as { uploadId: string; path: string };
+  const jc = (await c.json()) as { uploadId: string };
+  expect(jc.uploadId).toBe(ja.uploadId);
+  expect(await raced()).toHaveLength(1);
+  expect(sha256hex(new Uint8Array(await Bun.file(ja.path).arrayBuffer()))).toBe(sha256);
+});
+
+test("/upload writes the body to disk as it arrives instead of buffering it whole", async () => {
+  /* The bytes must reach the staging file while the body is still arriving: a
+   * 1 GiB attachment buffered in memory first (then copied once more into one
+   * array) is two gigabytes of engine heap. The stream is held open after the
+   * first megabyte until the file shows up on disk, or 3 s pass. */
+  const staging = join(process.env.CYC_DATA_DIR!, "staging-uploads");
+  const mine = async () => (await readdir(staging)).filter((n) => n.endsWith("-streamed.bin"));
+  const part = randomBytes(1024 * 1024);
+  let ctl!: ReadableStreamDefaultController<Uint8Array>;
+  const body = new ReadableStream<Uint8Array>({ start(c) { ctl = c; } });
+  const sent = http.fetch("/upload", { method: "POST", body,
+    headers: { "content-type": "application/octet-stream", "x-filename": "streamed.bin" } });
+  ctl.enqueue(part);
+  let seenMidBody = 0;
+  await until(async () => {
+    const f = await mine();
+    seenMidBody = f.length ? Bun.file(join(staging, f[0])).size : 0;
+    return seenMidBody > 0;
+  }, { timeoutMs: 3000, what: "the staged file to grow mid-body" }).catch(() => {});
+  ctl.enqueue(part);
+  ctl.close();
+  const res = await sent;
+  expect(res.status).toBe(200);
+  const j = (await res.json()) as { size: number; path: string };
+  expect(j.size).toBe(2 * part.byteLength);
+  expect(seenMidBody, "nothing was on disk until the whole body had arrived").toBeGreaterThan(0);
+  expect(Bun.file(j.path).size).toBe(2 * part.byteLength);
+  const { stat } = await import("node:fs/promises");
+  expect((await stat(j.path)).mode & 0o777).toBe(0o600);
 });

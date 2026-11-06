@@ -4,7 +4,7 @@
  * (requireOwner/requireLocal), exactly as the if-chain had them. */
 
 import type { RoutesCtx } from "./ctx.ts";
-import { STATE_BODY_MAX_BYTES, UPLOAD_BODY_MAX_BYTES, readBodyCapped, readTextCapped } from "../storage/body-limits.ts";
+import { STATE_BODY_MAX_BYTES, UPLOAD_BODY_MAX_BYTES, readBodyCapped, readTextCapped, writeBodyCapped } from "../storage/body-limits.ts";
 import { cleanDuration } from "../chat/chatmsg.ts";
 import { audio, audioCacheBytes, audioFromDisk, audioPath, cacheAudio, growing } from "../chat/clips.ts";
 import { readState, writeState } from "../storage/docstate.ts";
@@ -17,7 +17,7 @@ import { UPLOAD_MAX } from "../chat/uploads.ts";
 import { chmod, unlink } from "node:fs/promises";
 import { join } from "node:path";
 
-/* Eight megabytes, well under UPLOAD_MAX's fifty. A camera-roll photo off a
+/* Eight megabytes, far under UPLOAD_MAX's gigabyte. A camera-roll photo off a
  * phone is two to five; anything past this is not a face, and it is a file that
  * every device on the tailnet then downloads on every boot. */
 const PHOTO_MAX = 8 * 1024 * 1024;
@@ -96,21 +96,27 @@ export async function mediaRoutes(ctx: RoutesCtx, req: Request, url: URL, path: 
   if (path === "/upload" && req.method === "POST") {
     const denied = await requireOwner(req, server);
     if (denied) return denied;
-    const got = await readBodyCapped(req, UPLOAD_MAX);
-    if (!got.ok) return got.response;
-    const bytes = got.value;
-    if (bytes.byteLength === 0) return json({ error: "empty body" }, 400);
-    if (bytes.byteLength > UPLOAD_MAX) return json({ error: "too large" }, 413);
     const mime = req.headers.get("content-type") || "application/octet-stream";
     const raw = req.headers.get("x-filename") || "upload";
     // never let a client-supplied name escape the directory
     const name = (decodeURIComponent(raw).split("/").pop() || "upload").replace(/[^\w.\- ]+/g, "_").slice(0, 120);
     const uploadId = crypto.randomUUID();
     const stored = `${ctx.uploads.dir}${uploadId}-${name}`;
-    await writePrivate(stored, bytes);
+    /* STREAMED TO ITS FILE, never buffered: an attachment may be 1 GiB, and
+     * holding it (plus the one-array copy a buffered read makes) would be two
+     * gigabytes of engine heap. Over the cap, the partial file is removed and
+     * no uploadId is handed out. */
+    const got = await writeBodyCapped(req, UPLOAD_MAX, stored);
+    if (!got.ok) return got.response;
+    const size = got.value;
+    if (size === 0) {
+      await unlink(stored).catch(() => {});
+      return json({ error: "empty body" }, 400);
+    }
     ctx.uploads.minted.add(uploadId);
     // after the write, and not awaited: the answer is what the page is waiting
-    // on, and this file is the newest so the sweep cannot touch it
+    // on, and this file is the newest, inside UPLOAD_KEEP_BYTES (two of the
+    // largest attachment) by construction, so the sweep cannot touch it
     void ctx.uploads.trimUploads("upload");
     /* HOW LONG THE RECORDING IS, minted here with the file rather than taken
      * on trust later.
@@ -125,7 +131,7 @@ export async function mediaRoutes(ctx: RoutesCtx, req: Request, url: URL, path: 
       uploadId,
       name,
       mime,
-      size: bytes.byteLength,
+      size,
       path: stored,
       image: mime.startsWith("image/"),
       ...(durationS ? { durationS } : {}),

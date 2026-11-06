@@ -32,7 +32,8 @@ import { join } from "node:path";
 
 /* The two ceilings the fronted routes enforce, applied at BEGIN so an oversize
  * transfer is refused (413) before a single byte moves. A voice note rides
- * user-audio (300 MB, his call 2026-08-09); an attachment rides upload (50 MB). */
+ * user-audio (300 MB, his call 2026-08-09); an attachment rides upload (1 GiB,
+ * his call 2026-11-07). */
 const CAP: Record<TransferKind, number> = {
   "user-audio": UPLOAD_BODY_MAX_BYTES,
   upload: UPLOAD_MAX,
@@ -172,6 +173,134 @@ function frontedResponse(status: number, headers: Record<string, string>,
   return new Response(body, { status, headers: outHeaders });
 }
 
+/* The finish in flight per transfer id (see the finish route). In memory
+ * only: a finish never outlives the process that runs it, and after a restart
+ * the chunks or finished.json on disk say where it got to. */
+const finishing = new Map<string, Promise<Response>>();
+
+/** Assemble, verify, hand to the fronted route, cache its reply. */
+async function finishTransfer(ctx: RoutesCtx, id: string, server: import("bun").Server): Promise<Response> {
+  const meta = await readMeta(id);
+  if (!meta) return json({ error: "no such transfer" }, 404);
+  /* Already finished: return the cached fronted reply, byte-for-byte, with no
+   * second upload. This is what makes a lost finish reply (a flap on the way
+   * back, a reload mid-finish) converge on ONE msgId instead of two clips. */
+  const cached = await readFinished(id);
+  if (cached) {
+    ctx.log("transfer.finish.cached", { id, kind: meta.kind, status: cached.status,
+      why: "finish repeated after success; the cached reply is returned, nothing re-uploaded" });
+    return frontedResponse(cached.status, cached.headers,
+      new Uint8Array(Buffer.from(cached.bodyB64, "base64")));
+  }
+  const count = chunkCount(meta.size);
+  const have = await haveList(id);
+  if (have.length !== count) {
+    // Not every chunk is here yet; the chunks that ARE here are kept so the
+    // app can fill the gap and finish again.
+    ctx.log("transfer.finish.incomplete", { id, have: have.length, chunks: count,
+      why: "finish called before every chunk landed; chunks kept for the app to resume" });
+    return json({ ok: false, error: "incomplete", have }, 409);
+  }
+
+  // Assemble in order into one file, hashing and counting as we go: this loop
+  // holds one chunk at a time. Downstream, /upload streams the assembled file
+  // into its stored copy (writeBodyCapped), so an attachment of any size up to
+  // its 1 GiB cap never sits in engine memory; /user-audio still reads its
+  // body whole (readBodyCapped, up to its 300 MB cap) before persisting it.
+  // Disk, not memory, is what a big attachment costs here: the chunks, this
+  // assembled copy and the stored file are all on disk at the moment of the
+  // handoff (three times the size), and the first two go once it succeeds.
+  const assembled = join(dirOf(id), ".assembled");
+  const hasher = new Bun.CryptoHasher("sha256");
+  let total = 0;
+  const sink = Bun.file(assembled).writer();
+  try {
+    for (let i = 0; i < count; i++) {
+      const buf = new Uint8Array(await Bun.file(join(dirOf(id), String(i))).arrayBuffer());
+      hasher.update(buf);
+      total += buf.byteLength;
+      sink.write(buf);
+    }
+    await sink.end();
+  } catch (e) {
+    await Promise.resolve(sink.end()).catch(() => {});
+    await rm(assembled, { force: true });
+    ctx.log("transfer.finish.assemble-failed", { id, err: String(e) });
+    return json({ ok: false, error: "assemble failed" }, 500);
+  }
+  const gotSha = hasher.digest("hex");
+  if (total !== meta.size || gotSha !== meta.sha256) {
+    /* The bytes on disk are not the bytes the app promised. Keep the chunks
+     * (something re-sent one wrong; a re-PUT + finish can still succeed) and
+     * refuse; this is the definitive "could not send" the bubble draws. */
+    await rm(assembled, { force: true });
+    ctx.log("transfer.finish.mismatch", { id, wantSize: meta.size, gotSize: total,
+      wantSha: meta.sha256, gotSha,
+      why: "the assembled bytes do not match the declared size/sha256; chunks kept, refused" });
+    return json({ ok: false, error: "hash mismatch" }, 422);
+  }
+
+  // Hand the assembled bytes to the route this transfer fronts, through the
+  // SAME routeRequest the sealed tunnel and localhost use, so the reply is
+  // byte-identical to a direct upload. Marked sealed because this synthetic
+  // in-process Request never touched a socket (see httpx.markSealedTunnel).
+  const target = meta.kind === "user-audio"
+    ? "/user-audio" + (meta.cid ? `?cid=${encodeURIComponent(meta.cid)}` : "")
+    : "/upload";
+  const headers = new Headers();
+  headers.set("content-type", meta.mime);
+  headers.set("content-length", String(total));
+  if (meta.kind === "upload" && meta.name) {
+    headers.set("x-filename", encodeURIComponent(meta.name));
+  }
+  if (meta.kind === "upload" && meta.durationS) {
+    headers.set("x-duration-s", String(meta.durationS));
+  }
+  const subReq = new Request(SYNTH_ORIGIN + target, {
+    method: "POST",
+    headers,
+    body: Bun.file(assembled),
+  });
+  markSealedTunnel(subReq);
+  let res: Response;
+  try {
+    res = await ctx.routeRequest(subReq, server);
+  } catch (e) {
+    await rm(assembled, { force: true });
+    ctx.log("transfer.finish.route-threw", { id, target, err: String(e) });
+    return json({ ok: false, error: "handoff failed" }, 500);
+  }
+
+  const bodyBytes = new Uint8Array(await res.arrayBuffer());
+  const resHeaders: Record<string, string> = {};
+  res.headers.forEach((v, k) => { resHeaders[k] = v; });
+
+  if (res.ok) {
+    // The fronted route has the bytes now: the chunks and the assembled copy
+    // are dead weight and go. meta.json stays, with the reply cached beside it
+    // in finished.json, so a repeat finish returns this same reply (one msgId,
+    // never a second upload) until the sweeper removes the dir.
+    const chunks = await haveList(id);
+    await Promise.all(chunks.map((i) => rm(join(dirOf(id), String(i)), { force: true })));
+    await rm(assembled, { force: true });
+    const rec: FinishedRecord = { status: res.status, headers: resHeaders,
+      bodyB64: Buffer.from(bodyBytes).toString("base64"), cid: meta.cid, at: Date.now() };
+    await writePrivate(finishedPath(id), JSON.stringify(rec));
+    ctx.log("transfer.finish.ok", { id, kind: meta.kind, size: total, status: res.status });
+  } else {
+    // The route refused (its own cap, a persist failure). Drop the assembled
+    // copy but KEEP the chunks; the status is returned to the app verbatim.
+    await rm(assembled, { force: true });
+    ctx.log("transfer.finish.route-refused", { id, kind: meta.kind, status: res.status });
+  }
+  /* Verbatim: the same status, headers and body the direct route produced, so
+   * the app's uploadAudio/uploadFile parsing sees exactly what it sees today.
+   * A fresh Response because the original body stream is single-use once read
+   * by the caller, plus x-cyc-fronted: 1 so the app knows this status is the
+   * fronted route's verdict. */
+  return frontedResponse(res.status, resHeaders, bodyBytes);
+}
+
 export async function transferRoutes(ctx: RoutesCtx, req: Request, url: URL, path: string,
   server: import("bun").Server): Promise<Response | null> {
 
@@ -300,124 +429,26 @@ export async function transferRoutes(ctx: RoutesCtx, req: Request, url: URL, pat
     const denied = await requireOwner(req, server);
     if (denied) return denied;
     const id = fin[1];
-    const meta = await readMeta(id);
-    if (!meta) return json({ error: "no such transfer" }, 404);
-    /* Already finished: return the cached fronted reply, byte-for-byte, with no
-     * second upload. This is what makes a lost finish reply (a flap on the way
-     * back, a reload mid-finish) converge on ONE msgId instead of two clips. */
-    const cached = await readFinished(id);
-    if (cached) {
-      ctx.log("transfer.finish.cached", { id, kind: meta.kind, status: cached.status,
-        why: "finish repeated after success; the cached reply is returned, nothing re-uploaded" });
-      return frontedResponse(cached.status, cached.headers,
-        new Uint8Array(Buffer.from(cached.bodyB64, "base64")));
+    /* ONE FINISH PER TRANSFER AT A TIME. The app's step deadline (30 s) can
+     * run out while a big finish is still assembling and storing, and its
+     * retry arrives here mid-finish: finished.json is not written yet, so the
+     * retry used to assemble the same chunks again and hand a SECOND copy to
+     * /upload (two uploadIds for one file). A finish already running for this
+     * id is joined instead, and every caller gets its own copy of the one
+     * reply. A finish after it settled reads the cached reply as before. */
+    const running = finishing.get(id);
+    if (running) {
+      ctx.log("transfer.finish.joined", { id,
+        why: "a finish for this transfer is already running; this one waits for its reply" });
+      return (await running).clone();
     }
-    const count = chunkCount(meta.size);
-    const have = await haveList(id);
-    if (have.length !== count) {
-      // Not every chunk is here yet; the chunks that ARE here are kept so the
-      // app can fill the gap and finish again.
-      ctx.log("transfer.finish.incomplete", { id, have: have.length, chunks: count,
-        why: "finish called before every chunk landed; chunks kept for the app to resume" });
-      return json({ ok: false, error: "incomplete", have }, 409);
-    }
-
-    // Assemble in order into one file, hashing and counting as we go: this loop
-    // holds one chunk at a time. What DOES buffer whole is downstream: the
-    // fronted route reads its body with readBodyCapped, which materialises the
-    // entire assembled file in memory (up to that route's cap, 300 MB for
-    // user-audio) before persisting it; and the app hashed the whole blob in
-    // memory at begin. The transfer buys resumability over a flapping pipe, not
-    // a smaller peak on the engine.
-    const assembled = join(dirOf(id), ".assembled");
-    const hasher = new Bun.CryptoHasher("sha256");
-    let total = 0;
-    const sink = Bun.file(assembled).writer();
+    const p = finishTransfer(ctx, id, server);
+    finishing.set(id, p);
     try {
-      for (let i = 0; i < count; i++) {
-        const buf = new Uint8Array(await Bun.file(join(dirOf(id), String(i))).arrayBuffer());
-        hasher.update(buf);
-        total += buf.byteLength;
-        sink.write(buf);
-      }
-      await sink.end();
-    } catch (e) {
-      await Promise.resolve(sink.end()).catch(() => {});
-      await rm(assembled, { force: true });
-      ctx.log("transfer.finish.assemble-failed", { id, err: String(e) });
-      return json({ ok: false, error: "assemble failed" }, 500);
+      return (await p).clone();
+    } finally {
+      finishing.delete(id);
     }
-    const gotSha = hasher.digest("hex");
-    if (total !== meta.size || gotSha !== meta.sha256) {
-      /* The bytes on disk are not the bytes the app promised. Keep the chunks
-       * (something re-sent one wrong; a re-PUT + finish can still succeed) and
-       * refuse; this is the definitive "could not send" the bubble draws. */
-      await rm(assembled, { force: true });
-      ctx.log("transfer.finish.mismatch", { id, wantSize: meta.size, gotSize: total,
-        wantSha: meta.sha256, gotSha,
-        why: "the assembled bytes do not match the declared size/sha256; chunks kept, refused" });
-      return json({ ok: false, error: "hash mismatch" }, 422);
-    }
-
-    // Hand the assembled bytes to the route this transfer fronts, through the
-    // SAME routeRequest the sealed tunnel and localhost use, so the reply is
-    // byte-identical to a direct upload. Marked sealed because this synthetic
-    // in-process Request never touched a socket (see httpx.markSealedTunnel).
-    const target = meta.kind === "user-audio"
-      ? "/user-audio" + (meta.cid ? `?cid=${encodeURIComponent(meta.cid)}` : "")
-      : "/upload";
-    const headers = new Headers();
-    headers.set("content-type", meta.mime);
-    headers.set("content-length", String(total));
-    if (meta.kind === "upload" && meta.name) {
-      headers.set("x-filename", encodeURIComponent(meta.name));
-    }
-    if (meta.kind === "upload" && meta.durationS) {
-      headers.set("x-duration-s", String(meta.durationS));
-    }
-    const subReq = new Request(SYNTH_ORIGIN + target, {
-      method: "POST",
-      headers,
-      body: Bun.file(assembled),
-    });
-    markSealedTunnel(subReq);
-    let res: Response;
-    try {
-      res = await ctx.routeRequest(subReq, server);
-    } catch (e) {
-      await rm(assembled, { force: true });
-      ctx.log("transfer.finish.route-threw", { id, target, err: String(e) });
-      return json({ ok: false, error: "handoff failed" }, 500);
-    }
-
-    const bodyBytes = new Uint8Array(await res.arrayBuffer());
-    const resHeaders: Record<string, string> = {};
-    res.headers.forEach((v, k) => { resHeaders[k] = v; });
-
-    if (res.ok) {
-      // The fronted route has the bytes now: the chunks and the assembled copy
-      // are dead weight and go. meta.json stays, with the reply cached beside it
-      // in finished.json, so a repeat finish returns this same reply (one msgId,
-      // never a second upload) until the sweeper removes the dir.
-      const chunks = await haveList(id);
-      await Promise.all(chunks.map((i) => rm(join(dirOf(id), String(i)), { force: true })));
-      await rm(assembled, { force: true });
-      const rec: FinishedRecord = { status: res.status, headers: resHeaders,
-        bodyB64: Buffer.from(bodyBytes).toString("base64"), cid: meta.cid, at: Date.now() };
-      await writePrivate(finishedPath(id), JSON.stringify(rec));
-      ctx.log("transfer.finish.ok", { id, kind: meta.kind, size: total, status: res.status });
-    } else {
-      // The route refused (its own cap, a persist failure). Drop the assembled
-      // copy but KEEP the chunks; the status is returned to the app verbatim.
-      await rm(assembled, { force: true });
-      ctx.log("transfer.finish.route-refused", { id, kind: meta.kind, status: res.status });
-    }
-    /* Verbatim: the same status, headers and body the direct route produced, so
-     * the app's uploadAudio/uploadFile parsing sees exactly what it sees today.
-     * A fresh Response because the original body stream is single-use once read
-     * by the caller, plus x-cyc-fronted: 1 so the app knows this status is the
-     * fronted route's verdict. */
-    return frontedResponse(res.status, resHeaders, bodyBytes);
   }
 
   return null;

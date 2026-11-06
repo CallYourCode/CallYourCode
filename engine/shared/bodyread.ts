@@ -17,8 +17,14 @@
  * agent-engine/src/storage/docstate.ts -- for one constant, STATE_BODY_MAX_BYTES, that the
  * app server has no route for.
  *
+ * A body too large to hold (an attachment, up to 1 GiB) is not read at all: it
+ * is WRITTEN, chunk by chunk as it arrives, to the file the route keeps
+ * (writeBodyCapped), under the same declared-then-counted cap.
+ *
  *   bun test agent-engine/src/storage/body-limits.test.ts
  */
+
+import { open, unlink } from "node:fs/promises";
 
 export type CappedBody<T> =
   | { ok: true; value: T }
@@ -94,6 +100,48 @@ export async function readBodyCapped(req: Request, maxBytes: number): Promise<Ca
     o += c.byteLength;
   }
   return { ok: true, value: out };
+}
+
+/** The body streamed into a NEW file at `path` (created 0600, never an
+ *  existing one), one arriving chunk at a time, so nothing near the cap is
+ *  ever held in memory. The value is the byte count written. Over the cap (the
+ *  declared length, or the count passing it mid-stream) the read stops, the
+ *  partial file is removed, and the 413 is returned; a write that throws
+ *  removes the partial file too and rethrows. */
+export async function writeBodyCapped(req: Request, maxBytes: number, path: string):
+  Promise<CappedBody<number>> {
+  const declared = declaredLength(req);
+  if (declared !== null && declared > maxBytes) {
+    await cancelBody(req);
+    return { ok: false, response: bodyTooLarge(maxBytes) };
+  }
+  const fh = await open(path, "wx", 0o600);
+  const reader = req.body?.getReader();
+  let n = 0;
+  let kept = false;
+  try {
+    if (reader) {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        if (n + value.byteLength > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return { ok: false, response: bodyTooLarge(maxBytes) };
+        }
+        await fh.write(value);
+        n += value.byteLength;
+      }
+    }
+    await fh.close();
+    kept = true;
+    return { ok: true, value: n };
+  } finally {
+    if (!kept) {
+      await fh.close().catch(() => {});
+      await unlink(path).catch(() => {});
+    }
+  }
 }
 
 /** UTF-8 text of a capped body. */

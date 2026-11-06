@@ -37,6 +37,7 @@ import {
   readBodyCapped,
   readJsonCapped,
   readTextCapped,
+  writeBodyCapped,
 } from "./body-limits.ts";
 import { DOC_STATE_MAX_BYTES } from "./docstate.ts";
 import { serveRoutes, type ServedRoutes } from "../test-utils/serve-routes.ts";
@@ -67,6 +68,37 @@ async function tooLarge(r: { ok: false; response: Response } | { ok: true; value
   expect(r.response.headers.get("access-control-allow-origin")).toBeNull();
   expect(await r.response.json()).toEqual({ error: "body too large", max });
 }
+
+test("writeBodyCapped streams into a new 0600 file, and over the cap leaves no file behind", async () => {
+  /* The attachment path's reader: the body goes to disk as it arrives. Exactly
+   * the cap is kept; one byte over (declared, or counted mid-stream with no
+   * length) is the same 413 as the buffered readers, and the partial file is
+   * gone. It never writes over a file that is already there. */
+  const { stat, writeFile } = await import("node:fs/promises");
+  const dir = await tmpDir("cyc-bodywrite-");
+  const at = `${dir}/at`;
+  const ok = await writeBodyCapped(reqOf({ body: new Uint8Array(CAP) }), CAP, at);
+  expect(ok).toEqual({ ok: true, value: CAP });
+  expect(Bun.file(at).size).toBe(CAP);
+  expect((await stat(at)).mode & 0o777).toBe(0o600);
+
+  const declared = `${dir}/declared`;
+  await tooLarge(await writeBodyCapped(
+    reqOf({ headers: { "content-length": String(CAP + 1) }, body: "x" }), CAP, declared), CAP);
+  expect(await Bun.file(declared).exists()).toBe(false);
+
+  const counted = `${dir}/counted`;
+  const stream = new ReadableStream<Uint8Array>({ start(c) {
+    c.enqueue(new Uint8Array(CAP - 4)); c.enqueue(new Uint8Array(8)); c.close();
+  } });
+  await tooLarge(await writeBodyCapped(reqOf({ body: stream }), CAP, counted), CAP);
+  expect(await Bun.file(counted).exists()).toBe(false);
+
+  const taken = `${dir}/taken`;
+  await writeFile(taken, "mine");
+  await expect(writeBodyCapped(reqOf({ body: "x" }), CAP, taken)).rejects.toThrow();
+  expect(await Bun.file(taken).text()).toBe("mine");
+});
 
 test("the three class caps are the numbers the routes will use", () => {
   expect(JSON_BODY_MAX_BYTES).toBe(80 * 1024);
