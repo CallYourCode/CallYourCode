@@ -326,8 +326,8 @@ export function cancelAttachmentSend(sessionId: string, localId: string): boolea
   notifyNow();
   // The parking window: sendAttachments paints sendPct 0 (the cancel X) from
   // the first frame, while each file's parkAndWrite (the whole blob into IDB
-  // plus a whole-blob sha256, 0.5-2s for a big file) is still running and no
-  // row exists yet. discardSend's cancel above catches only the rows that
+  // plus a sha256 read slice by slice, seconds for a big file) is still
+  // running and no row exists yet. discardSend's cancel above catches only the rows that
   // exist NOW; a file still parking gets its queued row written AFTER the
   // cancel and, with the intent already gone, the worker would upload it in
   // full in the background (resuming across reloads) and leave its done row

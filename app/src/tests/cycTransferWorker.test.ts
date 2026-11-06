@@ -138,25 +138,23 @@ function fakeClient(over: Partial<FakeClient> = {}): FakeClient {
   };
 }
 
-// Two chunks: a blob just over one CHUNK. jsdom Blob has no arrayBuffer(), which
-// the worker's sha256 needs, so we attach one (a real browser Blob has it).
-const twoChunkBlob = (type = 'audio/webm') => {
-  const arr = new Uint8Array(CHUNK + 100);
-  const b = new Blob([arr], {type});
+// jsdom Blob has no arrayBuffer(), which the worker's sha256 reads its slices
+// with, so the blob and every slice of it get one (a real browser Blob has it).
+const readableBlob = (arr: Uint8Array, type: string): Blob => {
+  const b = new Blob([arr as BlobPart], {type});
   (b as unknown as {arrayBuffer: () => Promise<ArrayBuffer>}).arrayBuffer = async () =>
-    arr.buffer as ArrayBuffer;
+    arr.slice().buffer as ArrayBuffer;
+  (b as unknown as {slice: Blob['slice']}).slice = (start = 0, end = arr.length, t?: string) =>
+    readableBlob(arr.subarray(start, end), t ?? '');
   return b;
 };
 
+// Two chunks: a blob just over one CHUNK.
+const twoChunkBlob = (type = 'audio/webm') => readableBlob(new Uint8Array(CHUNK + 100), type);
+
 // A blob of exactly n chunks (the last one short), for the pipelining proofs.
-const nChunkBlob = (n: number, type = 'audio/webm') => {
-  const size = Math.max(0, n - 1) * CHUNK + 100;
-  const arr = new Uint8Array(size);
-  const b = new Blob([arr], {type});
-  (b as unknown as {arrayBuffer: () => Promise<ArrayBuffer>}).arrayBuffer = async () =>
-    arr.buffer as ArrayBuffer;
-  return b;
-};
+const nChunkBlob = (n: number, type = 'audio/webm') =>
+  readableBlob(new Uint8Array(Math.max(0, n - 1) * CHUNK + 100), type);
 const nChunkSize = (n: number) => Math.max(0, n - 1) * CHUNK + 100;
 
 function row(over: Partial<TransferRow> = {}): TransferRow {
@@ -917,7 +915,7 @@ describe('transfer worker', () => {
     expect(msg.status).toBe('failed');
     expect(msg.failReason).toBe('too large (over 256 KB)');
 
-    // No max in the 413: the kind's known cap (300 MB user-audio, 50 MB upload).
+    // No max in the 413: the kind's known cap (300 MB user-audio, 1 GB upload).
     store.clear();
     conns.length = 0;
     const bare = Object.assign(new Error('too large'), {status: 413});
@@ -927,7 +925,7 @@ describe('transfer worker', () => {
     seed(row({key: 'c3', blobKey: 'c3', kind: 'upload', ownerCid: 'm3'}));
     await flush();
     expect(store.get('c2')!.refused).toBe('too large (over 300 MB)');
-    expect(store.get('c3')!.refused).toBe('too large (over 50 MB)');
+    expect(store.get('c3')!.refused).toBe('too large (over 1 GB)');
 
     // Any other definitive refusal carries no reason: the generic copy stands.
     store.clear();
@@ -1517,5 +1515,62 @@ describe('transfer worker', () => {
     }
     expect(chan.transferPut).toHaveBeenCalledTimes(N);
     expect(store.get('c1')!.state).toBe('done');
+  });
+});
+
+// THE BEGIN HASH IS READ SLICE BY SLICE. A 1 GiB attachment hashed with one
+// whole-blob read and crypto.subtle.digest (one buffer in) held the whole file in
+// the tab, twice over; on a phone that is the tab's memory. The blob here refuses
+// a whole read outright, and every read the hash makes must be one slice of at
+// most 4 MiB. The digest must still be the standard one the engine recomputes.
+describe('transfer begin hash', () => {
+  beforeEach(() => {
+    store.clear();
+    sessions.clear();
+    conns.length = 0;
+    __resetForTest();
+  });
+
+  test('enqueue hashes in slices of at most 4 MiB, never the whole blob, and matches sha256', async () => {
+    const {createHash} = await import('node:crypto');
+    const SLICE = 4 * 1024 * 1024;
+    const arr = new Uint8Array(2 * SLICE + 12345);
+    for (let i = 0; i < arr.length; i++) arr[i] = (i * 131 + 17) & 0xff;
+    const blob = new Blob([arr], {type: 'video/quicktime'});
+    const reads: number[] = [];
+    (blob as unknown as {arrayBuffer: () => Promise<ArrayBuffer>}).arrayBuffer = async () => {
+      throw new Error('the whole blob was read into memory at once');
+    };
+    const slice = blob.slice.bind(blob);
+    (blob as unknown as {slice: Blob['slice']}).slice = (
+      start?: number,
+      end?: number,
+      type?: string
+    ) => {
+      reads.push((end ?? blob.size) - (start ?? 0));
+      return slice(start, end, type);
+    };
+    enqueue(blob, {key: 'big', sessionId: SID, kind: 'upload', name: 'IMG_0502.mov'});
+    await enqueued('big');
+    const r = store.get('big');
+    expect(r, 'no row: the hash never finished').toBeDefined();
+    expect(r!.sha256).toBe(createHash('sha256').update(arr).digest('hex'));
+    expect(r!.size).toBe(arr.length);
+    expect(reads.length).toBe(3);
+    expect(Math.max(...reads)).toBeLessThanOrEqual(SLICE);
+  });
+
+  test('the incremental Sha256 equals node sha256 at every padding boundary, in any piece sizes', async () => {
+    const {createHash} = await import('node:crypto');
+    const {Sha256} = await import('../engine/transfers/sha256');
+    for (const n of [0, 1, 55, 56, 57, 63, 64, 65, 119, 120, 128, 1000, CHUNK + 100]) {
+      const arr = new Uint8Array(n);
+      for (let i = 0; i < n; i++) arr[i] = (i * 7 + 3) & 0xff;
+      const want = createHash('sha256').update(arr).digest('hex');
+      expect(new Sha256().update(arr).hex(), `n=${n}`).toBe(want);
+      const h = new Sha256();
+      for (let o = 0; o < n; o += 37) h.update(arr.subarray(o, Math.min(n, o + 37)));
+      expect(h.hex(), `n=${n} in 37-byte pieces`).toBe(want);
+    }
   });
 });

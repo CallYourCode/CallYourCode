@@ -3,6 +3,7 @@ import type {TransferRow} from './rows';
 import * as clipVault from '../../audio/clipVault';
 import {cyclog} from '@/shared/logging';
 import {expBackoff} from '@/shared/backoff';
+import {Sha256} from './sha256';
 import {EngineOffline} from '../contract';
 import {putImage} from '../../features/media/imageCache';
 import * as drain from '../sync/drain';
@@ -50,10 +51,10 @@ export const MAX_OUTSTANDING = 32;
 const GONE_STATUSES = new Set([400, 413, 422]);
 
 // The engine's size caps per kind (routes/transfer.ts CAP: /user-audio 300 MB,
-// /upload 50 MB), for the failed bubble's reason when a 413 names no `max`.
+// /upload 1 GiB), for the failed bubble's reason when a 413 names no `max`.
 const KIND_CAP: Record<TransferRow['kind'], number> = {
   'user-audio': 300 * 1024 * 1024,
-  upload: 50 * 1024 * 1024
+  upload: 1024 * 1024 * 1024
 };
 
 function fmtBytes(n: number): string {
@@ -424,10 +425,18 @@ function blobBytes(blob: Blob): Promise<ArrayBuffer> {
   });
 }
 
-async function sha256hex(blob: Blob): Promise<string> {
-  const buf = await blobBytes(blob);
-  const digest = await crypto.subtle.digest('SHA-256', buf);
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+// The begin hash, one HASH_SLICE of the blob in memory at a time. A whole-blob
+// read plus crypto.subtle.digest (which takes one buffer) held the entire file,
+// a gigabyte or two for a 1 GiB attachment; slices keep it at a few megabytes.
+export const HASH_SLICE = 4 * 1024 * 1024;
+
+export async function sha256hex(blob: Blob): Promise<string> {
+  const h = new Sha256();
+  for (let off = 0; off < blob.size; off += HASH_SLICE) {
+    const end = Math.min(off + HASH_SLICE, blob.size);
+    h.update(new Uint8Array(await blobBytes(blob.slice(off, end))));
+  }
+  return h.hex();
 }
 
 // The connected edge, and the enqueue edge: look for transfers to move.
