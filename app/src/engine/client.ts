@@ -189,7 +189,7 @@ export class WsEngineClient implements EngineClient {
 
     send: (frame: object) => this.writeRaw(JSON.stringify(frame)),
 
-    drain: () => this.pipe?.drain() ?? Promise.resolve()
+    drain: () => this.drainWritten()
   });
 
   constructor(
@@ -678,7 +678,7 @@ export class WsEngineClient implements EngineClient {
     const stream = new SealedSttStream(
       {
         send: (frame) => this.writeRaw(JSON.stringify(frame)),
-        drain: () => this.pipe?.drain() ?? Promise.resolve(),
+        drain: () => this.drainWritten(),
         detach: (id) => this.sttStreams.delete(id)
       },
       handlers
@@ -1192,6 +1192,19 @@ export class WsEngineClient implements EngineClient {
 
     this.emit('status', 'disconnected');
     this.scheduleReconnect();
+  }
+
+  // The pipe's drain as a WRITER sees it. writeRaw only queues a frame on the
+  // seal chain; the sealed bytes reach the WebSocket a few awaits later. A drain
+  // read off bufferedAmount right after a send therefore saw a buffer that did
+  // not hold that frame yet and resolved at once, so the transfer worker's gate
+  // never held (measured: 9.5 MB in bufferedAmount against a 256 KiB low-water
+  // mark). Wait for every frame written so far to be sealed and on the socket,
+  // then for the socket to fall under its low-water mark.
+  private async drainWritten(): Promise<void> {
+    const sec = this.sec;
+    if (sec) await sec.writeChain.catch(() => {});
+    await (this.pipe?.drain() ?? Promise.resolve());
   }
 
   private sealReady(): boolean {

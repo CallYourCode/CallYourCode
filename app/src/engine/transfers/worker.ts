@@ -12,7 +12,8 @@ import {connOf, notifyNow, sessions} from '../store/registry';
 import type {CycEngineMessage} from '../store/types';
 
 // The resumable-transfer worker (Lane A). A single event-driven loop, at most
-// two transfers active at once, one chunk in flight per transfer. It runs only
+// two transfers active at once, sharing one window of MAX_OUTSTANDING chunks in
+// flight per engine pipe. It runs only
 // when the owning engine is live; offline it sleeps and sets no timers, and
 // it wakes on the connected edge (sync.onConnected -> pump()). Every step
 // persists progress, so a reload resumes from `acked`, never from byte zero.
@@ -37,12 +38,39 @@ const BACKOFF_MIN_MS = 1_000;
 const BACKOFF_MAX_MS = 30_000;
 const MAX_ACTIVE = 2;
 
-// The pipelined-PUT flow control. The pipe's own bufferedAmount drain is the
-// real gate (the worker awaits client.tunnelDrain between sends); this cap is
-// the safety net so an engine that accepts bytes but stalls on the replies can
-// never accumulate unbounded pending responses. At the cap the worker awaits
-// one outstanding PUT to settle before firing the next.
-export const MAX_OUTSTANDING = 32;
+// The pipelined-PUT flow control is ACK-CLOCKED: at most this many segment
+// PUTs are unanswered at once. The engine answers a PUT once the segment is on
+// its disk, so this window bounds the upload bytes queued ANYWHERE between the
+// worker and the engine: the seal chain, the WebSocket buffer, the OS socket
+// buffer, the link, the relay. Everything else the app says (a chat line, an
+// attach, a page fetch) rides the same ordered socket, so it waits behind at
+// most this many segments, never behind a file's worth. The pipe's drain
+// (client.tunnelDrain) cannot be that bound: it sees only bufferedAmount, not
+// the bytes already handed to the OS. Measured behind a 0.6 MB/s link with 32
+// in flight: 3.5 to 4.2 MB sat in the browser socket's Send-Q alone, and a
+// chat line took 14 to 17 s to reach the engine. Two keeps one segment on the
+// wire while the next is answered, which is the whole throughput a sequential
+// link has to give (scratchpad/upload-priority, before/after table). The
+// window belongs to the pipe, not to one transfer: the MAX_ACTIVE transfers on
+// one engine share it, so two files at once queue no more than one does.
+export const MAX_OUTSTANDING = 2;
+
+const windows = new WeakMap<TransferClient, {used: number; waiters: Array<() => void>}>();
+function windowOf(client: TransferClient): {used: number; waiters: Array<() => void>} {
+  let w = windows.get(client);
+  if (!w) windows.set(client, (w = {used: 0, waiters: []}));
+  return w;
+}
+async function takeSlot(client: TransferClient): Promise<void> {
+  const w = windowOf(client);
+  while (w.used >= MAX_OUTSTANDING) await new Promise<void>((r) => w.waiters.push(r));
+  w.used++;
+}
+function giveSlot(client: TransferClient): void {
+  const w = windowOf(client);
+  w.used--;
+  w.waiters.shift()?.();
+}
 
 // Transfer-route statuses that mean "retry cannot help": a malformed begin
 // (400), over the size cap (413), a hash mismatch at finish (422). A 404 is
@@ -593,14 +621,14 @@ async function moveBytes(row: TransferRow, client: TransferClient, bytes: Blob):
   const count = chunkCount(row.size);
   paintProgress(row);
 
-  // The PIPELINED PUT phase. The worker fires the missing segments back to
-  // back, gated ONLY by the pipe's bufferedAmount drain between sends (the
-  // whole flow control), and consumes each response asynchronously as a
+  // The PIPELINED PUT phase. The worker fires the missing segments, at most
+  // MAX_OUTSTANDING unanswered at once (the flow control: each answer clocks
+  // the next segment out), and consumes each response asynchronously as a
   // cumulative durability ack. The ordered reliable WebSocket owns delivery;
   // the engine answers as it writes each segment to its own file, so the
   // responses are order-independent and a `have` is authoritative cumulative
-  // state. MAX_OUTSTANDING caps the pending responses so an engine that takes
-  // bytes but stalls on the replies cannot accumulate unbounded state.
+  // state. The pipe's drain between sends is the second gate, for the
+  // WebSocket buffer only.
   const missing: number[] = [];
   const have = new Set(row.acked);
   for (let n = 0; n < count; n++) if (!have.has(n)) missing.push(n);
@@ -615,10 +643,13 @@ async function moveBytes(row: TransferRow, client: TransferClient, bytes: Blob):
   for (const n of missing) {
     if (dropped(row)) return; // cancelled: no more PUTs, no finish
     if (!clientFor(row.sessionId)) break; // lost the link: drain what is out, then park below
-    // At the safety cap, wait for one outstanding response before firing more,
-    // so the pending set never exceeds MAX_OUTSTANDING.
-    while (outstanding.size >= MAX_OUTSTANDING) await Promise.race(outstanding);
-    if (dropped(row) || !clientFor(row.sessionId)) break;
+    // At the window, wait for an outstanding response (this transfer's or a
+    // sibling's on the same pipe) before firing more.
+    await takeSlot(client);
+    if (dropped(row) || !clientFor(row.sessionId)) {
+      giveSlot(client);
+      break;
+    }
 
     const slice = bytes.slice(n * row.chunk, Math.min((n + 1) * row.chunk, row.size));
     const step = deadlineStep(row.key, (signal) => client.transferPut(row.id!, n, slice, {signal}));
@@ -637,14 +668,14 @@ async function moveBytes(row: TransferRow, client: TransferClient, bytes: Blob):
       })
       .finally(() => {
         outstanding.delete(p);
+        giveSlot(client);
       });
     outstanding.add(p);
 
-    // The one gate AND the response-await anchor. Wait for the sealed tunnel to
-    // drain under its low-water mark: dispatch is serialized by the drain (not
-    // by MAX_OUTSTANDING), and only once this segment's frames are handed to
-    // the channel post-drain do we arm its 30s deadline, so a segment queued
-    // behind backpressure cannot mass-timeout on a shared t0 clock.
+    // The buffer gate AND the response-await anchor. Wait for the sealed tunnel
+    // to drain under its low-water mark, and only once this segment's frames
+    // are handed to the socket post-drain arm its 30s deadline, so a segment
+    // queued behind backpressure cannot mass-timeout on a shared t0 clock.
     await client.tunnelDrain?.();
     step.arm();
   }

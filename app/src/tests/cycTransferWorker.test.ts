@@ -1201,7 +1201,7 @@ describe('transfer worker', () => {
 
   // ---- pipelined-streaming proofs (this build) ----------------------------
 
-  test('fail-before serialization proof: the serial reference stays at 1 in-flight; the pipelined worker overlaps and drains in one round trip', async () => {
+  test('fail-before serialization proof: the serial reference stays at 1 in-flight; the pipelined worker overlaps up to its window', async () => {
     const N = 8;
     const delay = 1000;
 
@@ -1250,26 +1250,30 @@ describe('transfer worker', () => {
     expect(serial.fn).toHaveBeenCalledTimes(N);
     expect(serial.max()).toBe(1);
 
-    // The real pipelined worker, same delayed mock: it fires every segment back
-    // to back and holds them all in the air at once.
+    // The real pipelined worker, same delayed mock: it holds a full window of
+    // segments in the air at once (overlapping, unlike the serial loop), and
+    // never more than the window.
     const pipe = trackingPut();
     const client = fakeClient({transferPut: pipe.fn});
     conn = plantConn('connected', client);
     vi.mocked(clipVault.get).mockResolvedValue({blob: nChunkBlob(N)} as never);
     seed(row({size: nChunkSize(N)}));
     await flush();
-    expect(pipe.fn).toHaveBeenCalledTimes(N);
-    expect(pipe.max()).toBe(N);
+    expect(pipe.fn).toHaveBeenCalledTimes(MAX_OUTSTANDING);
+    expect(pipe.max()).toBe(MAX_OUTSTANDING);
     expect(pipe.max()).toBeGreaterThan(1);
-    // And ONE delay window drains them all (not N sequential ones): the whole
-    // file finishes in ~one round trip.
-    await vi.advanceTimersByTimeAsync(delay);
-    await flush();
+    // N / window delay windows drain them all (not N sequential ones).
+    for (let i = 0; i < N / MAX_OUTSTANDING; i++) {
+      await vi.advanceTimersByTimeAsync(delay);
+      await flush();
+    }
+    expect(pipe.fn).toHaveBeenCalledTimes(N);
+    expect(pipe.max()).toBe(MAX_OUTSTANDING);
     expect(store.get('c1')!.state).toBe('done');
   });
 
   test('union: an out-of-order resolve never regresses acked (a stale smaller have cannot shrink it)', async () => {
-    const N = 3;
+    const N = MAX_OUTSTANDING; // one full window in the air
     const resolvers: Array<(v: {have: number[]}) => void> = [];
     const client = fakeClient({
       transferPut: vi.fn(() => new Promise<{have: number[]}>((r) => resolvers.push(r)))
@@ -1279,25 +1283,22 @@ describe('transfer worker', () => {
     seed(row({size: nChunkSize(N)}));
     await flush();
     expect(resolvers).toHaveLength(N);
+    const all = Array.from({length: N}, (_v, i) => i);
 
     // The LAST segment resolves first with the full cumulative have.
-    resolvers[2]({have: [0, 1, 2]});
+    resolvers[N - 1]({have: all});
     await flush();
-    expect(store.get('c1')!.acked).toEqual([0, 1, 2]);
+    expect(store.get('c1')!.acked).toEqual(all);
 
     // A later, stale, SMALLER have from an earlier segment must not regress it.
     resolvers[0]({have: [0]});
     await flush();
-    expect(store.get('c1')!.acked).toEqual([0, 1, 2]);
-
-    resolvers[1]({have: [1]});
-    await flush();
-    expect(store.get('c1')!.acked).toEqual([0, 1, 2]);
+    expect(store.get('c1')!.acked).toEqual(all);
     expect(store.get('c1')!.state).toBe('done');
   });
 
-  test('MAX_OUTSTANDING cap: pending responses never exceed 32, and the worker refills up to it', async () => {
-    const N = 40; // well over the cap of 32
+  test('MAX_OUTSTANDING window: pending responses never exceed it, and the worker refills up to it', async () => {
+    const N = 40; // well over the window
     let inFlight = 0;
     let maxInFlight = 0;
     const resolvers: Array<() => void> = [];
@@ -1317,7 +1318,7 @@ describe('transfer worker', () => {
     vi.mocked(clipVault.get).mockResolvedValue({blob: nChunkBlob(N)} as never);
     seed(row({size: nChunkSize(N)}));
     await flush();
-    // Fired up to the cap and then blocked: exactly 32 in the air, no more.
+    // Fired up to the window and then blocked: exactly the window in the air.
     expect(inFlight).toBe(MAX_OUTSTANDING);
     expect(client.transferPut).toHaveBeenCalledTimes(MAX_OUTSTANDING);
 
@@ -1354,14 +1355,15 @@ describe('transfer worker', () => {
     vi.mocked(clipVault.get).mockResolvedValue({blob: nChunkBlob(N)} as never);
     seed(row({size: nChunkSize(N)}));
     await flush();
-    // All four segments fired and outstanding.
-    expect(client.transferPut).toHaveBeenCalledTimes(4);
+    // One window (0, 1) fired and outstanding.
+    expect(client.transferPut).toHaveBeenCalledTimes(MAX_OUTSTANDING);
 
-    // Two confirm out of order; two (2, 3) are still in the air.
+    // Both confirm out of order; the window refills: 2, 3 are now in the air.
     resolvers.get(1)!({have: [0, 1]});
     resolvers.get(0)!({have: [0]});
     await flush();
     expect(store.get('c1')!.acked).toEqual([0, 1]);
+    expect(client.transferPut).toHaveBeenCalledTimes(4);
 
     // The pipe drops: the disconnected edge cuts the outstanding PUTs, they
     // reject, and the row parks queued with its id and its confirmed acked kept.
@@ -1435,26 +1437,26 @@ describe('transfer worker', () => {
     };
   }
 
-  test('the drain serializes dispatch, not MAX_OUTSTANDING: a throttled channel gates the pipeline below the cap', async () => {
-    const N = 6; // well under the cap of 32, so the cap can never be the limiter
-    const chan = throttledChannel(2); // low-water mark of two buffered segments
+  test('the drain gates dispatch below the window: a throttled channel holds the pipeline under MAX_OUTSTANDING', async () => {
+    const N = 6;
+    const chan = throttledChannel(1); // low-water mark of one buffered segment
     const client = fakeClient({transferPut: chan.transferPut, tunnelDrain: chan.tunnelDrain});
     conn = plantConn('connected', client);
     vi.mocked(clipVault.get).mockResolvedValue({blob: nChunkBlob(N)} as never);
     seed(row({size: nChunkSize(N)}));
     await flush();
-    // The drain blocked at the low-water mark: dispatch is parked at 2 in the
-    // buffer, though both the cap (32) and the file (6) are far larger. What
-    // gates the pipeline is the drain, not MAX_OUTSTANDING.
-    expect(chan.transferPut).toHaveBeenCalledTimes(2);
-    expect(MAX_OUTSTANDING).toBeGreaterThan(N);
+    // The drain blocked at the low-water mark: dispatch is parked at 1 in the
+    // buffer, though both the window and the file are larger. Here what gates
+    // the pipeline is the drain, not MAX_OUTSTANDING.
+    expect(chan.transferPut).toHaveBeenCalledTimes(1);
+    expect(MAX_OUTSTANDING).toBeGreaterThan(1);
     expect(chan.tunnelDrain).toHaveBeenCalled();
     // Draining/acking one segment at a time refills dispatch one at a time: the
     // number of PUTs fired tracks the drain, and the whole file completes.
     for (let guard = 0; guard < 100 && store.get('c1')!.state !== 'done'; guard++) {
       chan.flushOne();
       await flush();
-      expect(chan.buffered()).toBeLessThanOrEqual(2);
+      expect(chan.buffered()).toBeLessThanOrEqual(1);
     }
     expect(chan.transferPut).toHaveBeenCalledTimes(N);
     expect(store.get('c1')!.state).toBe('done');
@@ -1495,10 +1497,11 @@ describe('transfer worker', () => {
     expect(chan.signals[1]!.aborted).toBe(true);
   });
 
-  test('MAX_OUTSTANDING still caps the pipeline when the drain would allow more', async () => {
-    const N = 40; // over the cap
-    // Low-water mark far above the cap: the drain never blocks first, so the
-    // safety cap (32) is the binding limit even with the gate present.
+  test('MAX_OUTSTANDING caps the pipeline when the drain would allow more', async () => {
+    const N = 40; // over the window
+    // Low-water mark far above the window: the drain never blocks first (the
+    // bytes left the WebSocket buffer for the OS socket and the link, where
+    // bufferedAmount cannot see them), so the window is the binding limit.
     const chan = throttledChannel(1000);
     const client = fakeClient({transferPut: chan.transferPut, tunnelDrain: chan.tunnelDrain});
     conn = plantConn('connected', client);
@@ -1515,6 +1518,90 @@ describe('transfer worker', () => {
     }
     expect(chan.transferPut).toHaveBeenCalledTimes(N);
     expect(store.get('c1')!.state).toBe('done');
+  });
+
+  // HEAD-OF-LINE (upload-priority). Every chat line, attach and page fetch rides
+  // the same ordered sealed socket as the upload, so it waits behind whatever
+  // upload bytes are already queued below the app: the WebSocket buffer, the OS
+  // socket buffer, the link. bufferedAmount sees only the first; behind a
+  // 0.6 MB/s link the rig measured 3.5 to 4.2 MB in the browser socket's Send-Q
+  // and a 14 to 17 s chat line. Only the engine's answers can bound those bytes,
+  // so the unanswered PUTs are the window: two segments, never a file's worth.
+  test('an upload keeps at most two segments unanswered even when the drain never holds', async () => {
+    const N = 12;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const resolvers: Array<() => void> = [];
+    const client = fakeClient({
+      // the drain always says "room" (the bytes sit past the WebSocket buffer)
+      tunnelDrain: vi.fn(async () => {}),
+      transferPut: vi.fn((_id: string, n: number) => {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        return new Promise<{have: number[]}>((resolve) =>
+          resolvers.push(() => {
+            inFlight--;
+            resolve({have: Array.from({length: n + 1}, (_v, i) => i)});
+          })
+        );
+      })
+    });
+    conn = plantConn('connected', client);
+    vi.mocked(clipVault.get).mockResolvedValue({blob: nChunkBlob(N)} as never);
+    seed(row({size: nChunkSize(N)}));
+    await flush();
+    expect(client.transferPut).toHaveBeenCalledTimes(2);
+    for (let guard = 0; guard < 100 && store.get('c1')!.state !== 'done'; guard++) {
+      resolvers.shift()?.();
+      await flush();
+      expect(inFlight).toBeLessThanOrEqual(2);
+    }
+    expect(maxInFlight).toBe(2);
+    expect(client.transferPut).toHaveBeenCalledTimes(N);
+    expect(store.get('c1')!.state).toBe('done');
+  });
+
+  test('two transfers on one engine share the window: together they never hold more than it unanswered', async () => {
+    const N = 5;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const resolvers: Array<() => void> = [];
+    const client = fakeClient({
+      transferBegin: vi.fn(async (b: {sha256: string}) => ({id: 'x-' + b.sha256, chunk: CHUNK, have: [] as number[]})),
+      transferPut: vi.fn((_id: string, n: number) => {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        return new Promise<{have: number[]}>((resolve) =>
+          resolvers.push(() => {
+            inFlight--;
+            resolve({have: [n]});
+          })
+        );
+      })
+    });
+    conn = plantConn('connected', client);
+    vi.mocked(clipVault.get).mockResolvedValue({blob: nChunkBlob(N)} as never);
+    store.set('c1', row({key: 'c1', blobKey: 'c1', sha256: 'aa', size: nChunkSize(N)}));
+    store.set('c2', row({key: 'c2', blobKey: 'c2', sha256: 'bb', size: nChunkSize(N)}));
+    wake();
+    await flush();
+    // both rows are active (MAX_ACTIVE 2), yet only the one window is out
+    expect(store.get('c1')!.state).toBe('active');
+    expect(store.get('c2')!.state).toBe('active');
+    expect(inFlight).toBe(MAX_OUTSTANDING);
+    for (
+      let guard = 0;
+      guard < 200 && (store.get('c1')!.state !== 'done' || store.get('c2')!.state !== 'done');
+      guard++
+    ) {
+      resolvers.shift()?.();
+      await flush();
+      expect(inFlight).toBeLessThanOrEqual(MAX_OUTSTANDING);
+    }
+    expect(maxInFlight).toBe(MAX_OUTSTANDING);
+    expect(client.transferPut).toHaveBeenCalledTimes(2 * N);
+    expect(store.get('c1')!.state).toBe('done');
+    expect(store.get('c2')!.state).toBe('done');
   });
 });
 
