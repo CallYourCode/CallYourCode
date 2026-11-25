@@ -4,6 +4,7 @@ import * as clipVault from '../../audio/clipVault';
 import {cyclog} from '@/shared/logging';
 import {expBackoff} from '@/shared/backoff';
 import {Sha256} from './sha256';
+import {PutWindow} from './putWindow';
 import {EngineOffline} from '../contract';
 import {putImage} from '../../features/media/imageCache';
 import * as drain from '../sync/drain';
@@ -12,8 +13,8 @@ import {connOf, notifyNow, sessions} from '../store/registry';
 import type {CycEngineMessage} from '../store/types';
 
 // The resumable-transfer worker (Lane A). A single event-driven loop, at most
-// two transfers active at once, sharing one window of MAX_OUTSTANDING chunks in
-// flight per engine pipe. It runs only
+// two transfers active at once, sharing one window of chunks in flight per
+// engine pipe (putWindow.ts). It runs only
 // when the owning engine is live; offline it sleeps and sets no timers, and
 // it wakes on the connected edge (sync.onConnected -> pump()). Every step
 // persists progress, so a reload resumes from `acked`, never from byte zero.
@@ -38,38 +39,22 @@ const BACKOFF_MIN_MS = 1_000;
 const BACKOFF_MAX_MS = 30_000;
 const MAX_ACTIVE = 2;
 
-// The pipelined-PUT flow control is ACK-CLOCKED: at most this many segment
-// PUTs are unanswered at once. The engine answers a PUT once the segment is on
-// its disk, so this window bounds the upload bytes queued ANYWHERE between the
-// worker and the engine: the seal chain, the WebSocket buffer, the OS socket
-// buffer, the link, the relay. Everything else the app says (a chat line, an
-// attach, a page fetch) rides the same ordered socket, so it waits behind at
-// most this many segments, never behind a file's worth. The pipe's drain
-// (client.tunnelDrain) cannot be that bound: it sees only bufferedAmount, not
-// the bytes already handed to the OS. Measured behind a 0.6 MB/s link with 32
-// in flight: 3.5 to 4.2 MB sat in the browser socket's Send-Q alone, and a
-// chat line took 14 to 17 s to reach the engine. Two keeps one segment on the
-// wire while the next is answered, which is the whole throughput a sequential
-// link has to give (scratchpad/upload-priority, before/after table). The
-// window belongs to the pipe, not to one transfer: the MAX_ACTIVE transfers on
-// one engine share it, so two files at once queue no more than one does.
-export const MAX_OUTSTANDING = 2;
-
-const windows = new WeakMap<TransferClient, {used: number; waiters: Array<() => void>}>();
-function windowOf(client: TransferClient): {used: number; waiters: Array<() => void>} {
+// The pipelined-PUT flow control is ACK-CLOCKED: a PUT goes out only while the
+// pipe's window (transfers/putWindow.ts) has a free slot, and each answer gives
+// the slot back. The engine answers a PUT once the segment is on its disk, so
+// the window bounds the upload bytes queued ANYWHERE between the worker and the
+// engine (seal chain, WebSocket buffer, OS socket buffer, link, relay), which a
+// chat line, attach or page fetch on the same ordered socket would otherwise
+// wait behind. The pipe's drain (client.tunnelDrain) cannot be that bound: it
+// sees only bufferedAmount. The window is sized by the measured queueing delay
+// of the PUT answers (delay-based, see putWindow.ts), and it belongs to the
+// pipe, not to one transfer: the MAX_ACTIVE transfers on one engine share it,
+// so two files at once queue no more than one does.
+const windows = new WeakMap<TransferClient, PutWindow>();
+function windowOf(client: TransferClient): PutWindow {
   let w = windows.get(client);
-  if (!w) windows.set(client, (w = {used: 0, waiters: []}));
+  if (!w) windows.set(client, (w = new PutWindow()));
   return w;
-}
-async function takeSlot(client: TransferClient): Promise<void> {
-  const w = windowOf(client);
-  while (w.used >= MAX_OUTSTANDING) await new Promise<void>((r) => w.waiters.push(r));
-  w.used++;
-}
-function giveSlot(client: TransferClient): void {
-  const w = windowOf(client);
-  w.used--;
-  w.waiters.shift()?.();
 }
 
 // Transfer-route statuses that mean "retry cannot help": a malformed begin
@@ -171,7 +156,7 @@ const active = new Set<string>();
 const backoffTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 // The steps now in flight for a row. begin, GET and finish keep at most one in
-// the air, but the pipelined PUT phase keeps up to MAX_OUTSTANDING, so this is
+// the air, but the pipelined PUT phase keeps a window of them, so this is
 // a SET of controllers per row, not one. The disconnected edge and cancel abort
 // every controller in the set at once: a request already on a dead pipe can
 // never answer, and without the cut it would hold its deadline out; a cancel
@@ -222,6 +207,9 @@ sync.onConnected((engineKey) => {
 // in runTransfer routes the EngineOffline to state 'queued' with id and acked
 // kept, so the next connected edge resumes from the chunks the engine holds.
 sync.onDisconnected((engineKey) => {
+  // The next pipe is a new path: its window learns it again from the floor.
+  const owner = connOf(engineKey);
+  if (owner) windows.get(owner.client as unknown as TransferClient)?.reset();
   for (const key of [...inflight.keys()]) {
     const row = rows.get(key);
     if (!row || sessions.get(row.sessionId)?.engineKey !== engineKey) continue;
@@ -621,9 +609,9 @@ async function moveBytes(row: TransferRow, client: TransferClient, bytes: Blob):
   const count = chunkCount(row.size);
   paintProgress(row);
 
-  // The PIPELINED PUT phase. The worker fires the missing segments, at most
-  // MAX_OUTSTANDING unanswered at once (the flow control: each answer clocks
-  // the next segment out), and consumes each response asynchronously as a
+  // The PIPELINED PUT phase. The worker fires the missing segments while the
+  // pipe's window has room (the flow control: each answer clocks the next
+  // segment out and sizes the window), and consumes each response as a
   // cumulative durability ack. The ordered reliable WebSocket owns delivery;
   // the engine answers as it writes each segment to its own file, so the
   // responses are order-independent and a `have` is authoritative cumulative
@@ -640,21 +628,30 @@ async function moveBytes(row: TransferRow, client: TransferClient, bytes: Blob):
   // the failed index is simply still-missing on the next pass.
   let firstError: unknown;
 
+  // A burst on an idle pipe re-learns the path: the first PUT crosses an empty
+  // path, which is the window's baseline.
+  const win = windowOf(client);
+  if (win.used === 0) win.reset();
+
   for (const n of missing) {
     if (dropped(row)) return; // cancelled: no more PUTs, no finish
     if (!clientFor(row.sessionId)) break; // lost the link: drain what is out, then park below
     // At the window, wait for an outstanding response (this transfer's or a
     // sibling's on the same pipe) before firing more.
-    await takeSlot(client);
+    await win.take();
     if (dropped(row) || !clientFor(row.sessionId)) {
-      giveSlot(client);
+      win.give();
       break;
     }
 
     const slice = bytes.slice(n * row.chunk, Math.min((n + 1) * row.chunk, row.size));
+    const sentAt = Date.now();
     const step = deadlineStep(row.key, (signal) => client.transferPut(row.id!, n, slice, {signal}));
     const p: Promise<void> = step.promise
       .then((put) => {
+        // The answer is the window's round-trip sample (this PUT still holds
+        // its slot here, so a full window reads as limited).
+        win.ack(Date.now() - sentAt, win.used >= win.limit());
         if (dropped(row)) return;
         // UNION, never replace: an out-of-order resolve (a smaller cumulative
         // have arriving after a larger one) must never regress acked.
@@ -668,7 +665,7 @@ async function moveBytes(row: TransferRow, client: TransferClient, bytes: Blob):
       })
       .finally(() => {
         outstanding.delete(p);
-        giveSlot(client);
+        win.give();
       });
     outstanding.add(p);
 
