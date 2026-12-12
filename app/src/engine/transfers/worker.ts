@@ -64,10 +64,10 @@ function windowOf(client: TransferClient): PutWindow {
 const GONE_STATUSES = new Set([400, 413, 422]);
 
 // The engine's size caps per kind (routes/transfer.ts CAP: /user-audio 300 MB,
-// /upload 1 GiB), for the failed bubble's reason when a 413 names no `max`.
+// /upload 2 GiB), for the failed bubble's reason when a 413 names no `max`.
 const KIND_CAP: Record<TransferRow['kind'], number> = {
   'user-audio': 300 * 1024 * 1024,
-  upload: 1024 * 1024 * 1024
+  upload: 2 * 1024 * 1024 * 1024
 };
 
 function fmtBytes(n: number): string {
@@ -443,7 +443,7 @@ function blobBytes(blob: Blob): Promise<ArrayBuffer> {
 
 // The begin hash, one HASH_SLICE of the blob in memory at a time. A whole-blob
 // read plus crypto.subtle.digest (which takes one buffer) held the entire file,
-// a gigabyte or two for a 1 GiB attachment; slices keep it at a few megabytes.
+// two to four gigabytes for a 2 GiB attachment; slices keep it at a few megabytes.
 export const HASH_SLICE = 4 * 1024 * 1024;
 
 export async function sha256hex(blob: Blob): Promise<string> {

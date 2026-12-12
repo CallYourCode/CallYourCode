@@ -35,7 +35,7 @@ export const STATE_BODY_MAX_BYTES = DOC_STATE_MAX_BYTES;
  * 2026-08-09); photos keep their tighter route cap (PHOTO_MAX 8 MB) at the
  * call site so that path never buffers up to the voice-note ceiling. This is
  * also the tunnel's spool ceiling for a one-shot POST. Attachments are not in
- * this class: UPLOAD_MAX (1 GiB, chat/uploads.ts) is over it, so /upload never
+ * this class: UPLOAD_MAX (2 GiB, chat/uploads.ts) is over it, so /upload never
  * buffers; it streams its body to the stored file (writeBodyCapped), and the
  * app sends attachments as resumable transfers whose finish fronts it. */
 export const UPLOAD_BODY_MAX_BYTES = 300 * 1024 * 1024;

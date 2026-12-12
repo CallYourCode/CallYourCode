@@ -17,7 +17,7 @@ import { UPLOAD_MAX, isRecordedByCaller } from "../chat/uploads.ts";
 import { chmod, unlink } from "node:fs/promises";
 import { join } from "node:path";
 
-/* Eight megabytes, far under UPLOAD_MAX's gigabyte. A camera-roll photo off a
+/* Eight megabytes, far under UPLOAD_MAX's two gigabytes. A camera-roll photo off a
  * phone is two to five; anything past this is not a face, and it is a file that
  * every device on the tailnet then downloads on every boot. */
 const PHOTO_MAX = 8 * 1024 * 1024;
@@ -96,7 +96,7 @@ export async function mediaRoutes(ctx: RoutesCtx, req: Request, url: URL, path: 
   //
   // TWO WAYS IN, two ceilings. The app sends every attachment as a resumable
   // transfer whose finish hands the assembled file here in process: that path
-  // is bounded by UPLOAD_MAX (1 GiB) alone. A DIRECT POST (the legacy one-shot
+  // is bounded by UPLOAD_MAX (2 GiB) alone. A DIRECT POST (the legacy one-shot
   // client.uploadFile, which the composer no longer calls) is also bounded by
   // its transport before it gets here: the sealed tunnel spools it and refuses
   // past UPLOAD_BODY_MAX_BYTES (300 MB, tunnel-glue.ts), and the loopback
@@ -110,8 +110,8 @@ export async function mediaRoutes(ctx: RoutesCtx, req: Request, url: URL, path: 
     const name = (decodeURIComponent(raw).split("/").pop() || "upload").replace(/[^\w.\- ]+/g, "_").slice(0, 120);
     const uploadId = crypto.randomUUID();
     const stored = `${ctx.uploads.dir}${uploadId}-${name}`;
-    /* STREAMED TO ITS FILE, never buffered: an attachment may be 1 GiB, and
-     * holding it (plus the one-array copy a buffered read makes) would be two
+    /* STREAMED TO ITS FILE, never buffered: an attachment may be 2 GiB, and
+     * holding it (plus the one-array copy a buffered read makes) would be four
      * gigabytes of engine heap. Over the cap, the partial file is removed and
      * no uploadId is handed out.
      *

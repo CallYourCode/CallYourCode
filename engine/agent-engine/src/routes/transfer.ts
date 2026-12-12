@@ -32,8 +32,8 @@ import { join } from "node:path";
 
 /* The two ceilings the fronted routes enforce, applied at BEGIN so an oversize
  * transfer is refused (413) before a single byte moves. A voice note rides
- * user-audio (300 MB, his call 2026-08-09); an attachment rides upload (1 GiB,
- * his call 2026-11-07). */
+ * user-audio (300 MB, his call 2026-08-09); an attachment rides upload (2 GiB,
+ * his call 2026-12-12). */
 const CAP: Record<TransferKind, number> = {
   "user-audio": UPLOAD_BODY_MAX_BYTES,
   upload: UPLOAD_MAX,
@@ -265,7 +265,7 @@ async function finishTransfer(ctx: RoutesCtx, id: string, server: import("bun").
   // Assemble in order into one file, hashing and counting as we go: this loop
   // holds one chunk at a time. Downstream, /upload streams the assembled file
   // into its stored copy (writeBodyCapped), so an attachment of any size up to
-  // its 1 GiB cap never sits in engine memory; /user-audio still reads its
+  // its 2 GiB cap never sits in engine memory; /user-audio still reads its
   // body whole (readBodyCapped, up to its 300 MB cap) before persisting it.
   // Disk, not memory, is what a big attachment costs here: the chunks, this
   // assembled copy and the stored file are all on disk at the moment of the

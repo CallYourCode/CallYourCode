@@ -20,10 +20,11 @@ import { agentUploadsDir } from "../storage/datadir.ts";
 import { rootOf, resolveInRoot } from "../storage/files.ts";
 import { attachmentsOf, type ChatMsg, type UploadRec } from "./chatmsg.ts";
 
-/* The attachment ceiling: 1 GiB, the owner's call (2026-11-07), after a
- * 120000794-byte phone video was refused at the old 50 MiB. /upload streams to
- * disk (writeBodyCapped), so this bounds disk, never engine memory. */
-export const UPLOAD_MAX = 1024 * 1024 * 1024;
+/* The attachment ceiling: 2 GiB, the owner's call (2026-12-12, raised from the
+ * 1 GiB of 2026-11-07, itself raised after a 120000794-byte phone video was
+ * refused at the old 50 MiB). /upload streams to disk (writeBodyCapped), so
+ * this bounds disk, never engine memory. */
+export const UPLOAD_MAX = 2 * 1024 * 1024 * 1024;
 
 /* Attachments were the one store with no bound at all. Same shape as the audio
  * cache: newest first, a count cap AND a byte cap, because one large file is

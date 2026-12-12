@@ -915,7 +915,7 @@ describe('transfer worker', () => {
     expect(msg.status).toBe('failed');
     expect(msg.failReason).toBe('too large (over 256 KB)');
 
-    // No max in the 413: the kind's known cap (300 MB user-audio, 1 GB upload).
+    // No max in the 413: the kind's known cap (300 MB user-audio, 2 GB upload).
     store.clear();
     conns.length = 0;
     const bare = Object.assign(new Error('too large'), {status: 413});
@@ -925,7 +925,7 @@ describe('transfer worker', () => {
     seed(row({key: 'c3', blobKey: 'c3', kind: 'upload', ownerCid: 'm3'}));
     await flush();
     expect(store.get('c2')!.refused).toBe('too large (over 300 MB)');
-    expect(store.get('c3')!.refused).toBe('too large (over 1 GB)');
+    expect(store.get('c3')!.refused).toBe('too large (over 2 GB)');
 
     // Any other definitive refusal carries no reason: the generic copy stands.
     store.clear();
@@ -1680,7 +1680,7 @@ describe('transfer worker', () => {
   });
 });
 
-// THE BEGIN HASH IS READ SLICE BY SLICE. A 1 GiB attachment hashed with one
+// THE BEGIN HASH IS READ SLICE BY SLICE. A 2 GiB attachment hashed with one
 // whole-blob read and crypto.subtle.digest (one buffer in) held the whole file in
 // the tab, twice over; on a phone that is the tab's memory. The blob here refuses
 // a whole read outright, and every read the hash makes must be one slice of at

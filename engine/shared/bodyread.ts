@@ -17,7 +17,7 @@
  * agent-engine/src/storage/docstate.ts -- for one constant, STATE_BODY_MAX_BYTES, that the
  * app server has no route for.
  *
- * A body too large to hold (an attachment, up to 1 GiB) is not read at all: it
+ * A body too large to hold (an attachment, up to 2 GiB) is not read at all: it
  * is WRITTEN, chunk by chunk as it arrives, to the file the route keeps
  * (writeBodyCapped), under the same declared-then-counted cap.
  *

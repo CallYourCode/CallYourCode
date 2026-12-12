@@ -1,7 +1,7 @@
 // INCREMENTAL SHA-256 for the transfer worker's begin hash (FIPS 180-4).
 //
 // WebCrypto has no streaming digest: crypto.subtle.digest takes the whole
-// input as one buffer, so hashing a 1 GiB attachment that way first reads all
+// input as one buffer, so hashing a 2 GiB attachment that way first reads all
 // of it into one ArrayBuffer (and the digest may copy it again). On a phone
 // that is the tab's whole memory budget. This hasher takes the bytes in
 // pieces, so the caller reads a Blob one slice at a time and holds a slice,

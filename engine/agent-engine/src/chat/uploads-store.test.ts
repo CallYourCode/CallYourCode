@@ -327,6 +327,7 @@ async function sendOneMessage(tag: string, sizes: number[]) {
 for (const [label, sizes] of [
   ["900 MiB x 3", [900 * MiB, 900 * MiB, 900 * MiB]],
   ["1 GiB + 1 GiB + 10 KiB", [1024 * MiB, 1024 * MiB, 10 * 1024]],
+  ["2 GiB + 2 GiB + 10 KiB (the cap)", [2048 * MiB, 2048 * MiB, 10 * 1024]],
 ] as const) {
   test(`one pending message of ${label}: no attachment is trimmed before the send; old debris still goes`, async () => {
     const { staging, names } = await sendOneMessage(label.replace(/\W+/g, ""), [...sizes]);
@@ -344,7 +345,7 @@ test("a pending upload whose transfer has expired is debris: the next trim takes
   // newest first: f2 alone is over the 256 MiB debris budget, so both go
   expect(await readdir(staging)).toEqual([]);
   expect(UPLOAD_KEEP_BYTES).toBe(256 * MiB); // the debris budget is the original one, not raised
-  expect(UPLOAD_MAX).toBe(1024 * MiB);
+  expect(UPLOAD_MAX).toBe(2048 * MiB);
 });
 
 test("a file being written is in hand: a concurrent trim never unlinks it, and it is debris once released", async () => {

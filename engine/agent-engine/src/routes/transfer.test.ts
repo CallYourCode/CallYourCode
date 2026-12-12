@@ -412,7 +412,8 @@ test("the sweeper removes chunk dirs older than 7 days and keeps fresh ones", as
   expect(await Bun.file(join(transfersDir(), freshId, "meta.json")).exists()).toBe(true);
 });
 
-/* THE ATTACHMENT CEILING IS 1 GiB (owner's call, 2026-11-07), binary like
+/* THE ATTACHMENT CEILING IS 2 GiB (owner's call, 2026-12-12; 1 GiB from
+ * 2026-11-07), binary like
  * every other cap here. Proven at begin, where the refusal happens before a
  * byte moves, so none of these sizes is ever allocated: begin writes a
  * meta.json and nothing else. The first size is the production refusal of
@@ -426,22 +427,24 @@ async function beginStatus(kind: string, size: number, tag: string): Promise<{ s
   return { status: r.status, body: (await r.json()) as Record<string, unknown> };
 }
 
-test("attachment cap: the 120000794-byte IMG_0502.mov and exactly 1 GiB begin; 1 GiB + 1 is 413 with nothing stored", async () => {
+test("attachment cap: the 120000794-byte IMG_0502.mov, 1 GiB + 1 and exactly 2 GiB begin; 2 GiB + 1 is 413 with nothing stored", async () => {
   const prod = await beginStatus("upload", 120000794, "prod");
   expect(prod.status, "the production .mov must begin, not 413").toBe(200);
-  expect(UPLOAD_MAX).toBe(GiB);
-  const exact = await beginStatus("upload", GiB, "exact");
-  expect(exact.status, "exactly 1 GiB is legal: the cap is inclusive").toBe(200);
+  expect(UPLOAD_MAX).toBe(2 * GiB);
+  const past1 = await beginStatus("upload", GiB + 1, "past1");
+  expect(past1.status, "past the old 1 GiB cap is legal now").toBe(200);
+  const exact = await beginStatus("upload", 2 * GiB, "exact");
+  expect(exact.status, "exactly 2 GiB is legal: the cap is inclusive").toBe(200);
   expect(exact.body.chunk).toBe(CHUNK);
 
   const before = (await readdir(transfersDir())).sort();
-  const over = await beginStatus("upload", GiB + 1, "over");
+  const over = await beginStatus("upload", 2 * GiB + 1, "over");
   expect(over.status).toBe(413);
-  expect(over.body).toEqual({ error: "too large", max: GiB });
+  expect(over.body).toEqual({ error: "too large", max: 2 * GiB });
   // refused before storage: no transfer dir was made for it
   expect((await readdir(transfersDir())).sort()).toEqual(before);
 
-  for (const b of [prod, exact]) {
+  for (const b of [prod, past1, exact]) {
     await http.fetch(`/transfer/${b.body.id}`, { method: "DELETE" });
   }
 });
@@ -456,16 +459,16 @@ test("voice-note cap is unchanged: user-audio begins at 300 MiB and refuses 300 
   await http.fetch(`/transfer/${at.body.id}`, { method: "DELETE" });
 });
 
-test("/upload refuses a declared length over 1 GiB before staging anything", async () => {
+test("/upload refuses a declared length over 2 GiB before staging anything", async () => {
   const staging = join(process.env.CYC_DATA_DIR!, "staging-uploads");
   const before = (await readdir(staging)).sort();
   const req = new Request("http://127.0.0.1/upload", { method: "POST",
-    headers: { "content-type": "video/quicktime", "content-length": String(GiB + 1), "x-filename": "big.mov" },
+    headers: { "content-type": "video/quicktime", "content-length": String(2 * GiB + 1), "x-filename": "big.mov" },
     body: "x" });
   markSealedTunnel(req);
   const r = await http.ctx.routeRequest(req, { requestIP: () => null } as unknown as import("bun").Server);
   expect(r.status).toBe(413);
-  expect(await r.json()).toEqual({ error: "body too large", max: GiB });
+  expect(await r.json()).toEqual({ error: "body too large", max: 2 * GiB });
   expect((await readdir(staging)).sort()).toEqual(before);
 });
 
@@ -523,8 +526,8 @@ test("two finishes racing for one transfer converge on ONE upload and the same r
 
 test("/upload writes the body to disk as it arrives instead of buffering it whole", async () => {
   /* The bytes must reach the staging file while the body is still arriving: a
-   * 1 GiB attachment buffered in memory first (then copied once more into one
-   * array) is two gigabytes of engine heap. The stream is held open after the
+   * 2 GiB attachment buffered in memory first (then copied once more into one
+   * array) is four gigabytes of engine heap. The stream is held open after the
    * first megabyte until the file shows up on disk, or 3 s pass. */
   const staging = join(process.env.CYC_DATA_DIR!, "staging-uploads");
   const mine = async () => (await readdir(staging)).filter((n) => n.endsWith("-streamed.bin"));
