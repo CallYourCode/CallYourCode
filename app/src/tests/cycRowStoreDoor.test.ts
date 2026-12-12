@@ -157,4 +157,35 @@ describe('an old served send is never a pending overlay', () => {
       sessions.delete(SID);
     }
   });
+
+  // chat.order.broken on the owner's phone (2026-12-12): a refused upload's
+  // failed bubble was appended under the message he sent a minute after it,
+  // on every reload. A failed send never lands, so it keeps its own place by
+  // ts; a send still on its way keeps riding the tail (the engine appends it).
+  test('a failed send keeps its place by ts; a sending one rides the tail; the chat reads oldest to newest', async () => {
+    rowStore.__setBackingForTest(memTx().tx);
+    rowStore.setOpen(SID);
+    await rowStore.openWindow(SID, 100);
+    const failed = msg({role: 'user', text: '', ts: 1797098201791, seq: -1, cid: 'c-video',
+      status: 'failed'});
+    const sending = msg({role: 'user', text: 'typing', ts: 1797098400000, seq: -1, cid: 'c-now',
+      status: 'sending'});
+    const s = {id: SID, messages: [failed, sending], events: []} as never as import('../engine/store/types').CycEngineSession;
+    sessions.set(SID, s);
+    try {
+      rowStore.upsertSync(SID, [
+        mrow({mid: 'mr-a', seq: 714, ts: 1797098100000, text: 'before', role: 'claude'}),
+        mrow({mid: 'mr-b', seq: 715, ts: 1797098297433, text: 'after', role: 'user', cid: 'c-after'}),
+        mrow({mid: 'mr-c', seq: 716, ts: 1797098500000, text: 'reply', role: 'claude'})
+      ]);
+      applyProjection(SID);
+      expect(s.messages.map((m) => m.text || (m as CycEngineMessage).cid)).toEqual(['before', 'c-video', 'after', 'reply', 'typing']);
+      const failedAt = s.messages.indexOf(failed);
+      const settled = s.messages.slice(0, s.messages.length - 1);
+      expect(settled.every((m, i) => i === 0 || m.ts >= settled[i - 1].ts)).toBe(true);
+      expect(failedAt).toBe(1);
+    } finally {
+      sessions.delete(SID);
+    }
+  });
 });

@@ -916,18 +916,20 @@ describe('transfer worker', () => {
     expect(msg.failReason).toBe('too large (over 256 KB)');
 
     // No max in the 413: the kind's known cap (300 MB user-audio, 2 GB upload).
+    // An attachment names its own size and the limit, in the card's units.
     store.clear();
     conns.length = 0;
     const bare = Object.assign(new Error('too large'), {status: 413});
     const client2 = fakeClient({transferBegin: vi.fn(async () => Promise.reject(bare))});
     conn = plantConn('connected', client2);
     seed(row({key: 'c2', blobKey: 'c2'}));
-    seed(row({key: 'c3', blobKey: 'c3', kind: 'upload', ownerCid: 'm3'}));
+    seed(row({key: 'c3', blobKey: 'c3', kind: 'upload', ownerCid: 'm3', size: 2500000000}));
     await flush();
     expect(store.get('c2')!.refused).toBe('too large (over 300 MB)');
-    expect(store.get('c3')!.refused).toBe('too large (over 2 GB)');
+    expect(store.get('c3')!.refused).toBe('File too large: 2.33 GB, limit 2 GB');
 
-    // Any other definitive refusal carries no reason: the generic copy stands.
+    // Any other definitive refusal of a voice note carries no reason: its
+    // generic copy stands.
     store.clear();
     conns.length = 0;
     const bad = Object.assign(new Error('bad'), {status: 400});
@@ -939,6 +941,39 @@ describe('transfer worker', () => {
     await flush();
     expect(store.get('c4')!.state).toBe('gone');
     expect(store.get('c4')!.refused).toBeUndefined();
+  });
+
+  test('every engine refusal of an attachment names a reason, and its bubble is failed for good', async () => {
+    // A refused file used to show only a red tick (no reason, no way out):
+    // the owner read it as a stuck upload (2026-12-12). 400 and 422 say what
+    // happened too, and the bubble is marked gone (removal, not a retry).
+    const s = sessions.get(SID)!;
+    const msgs: Record<string, CycEngineMessage> = {};
+    for (const cid of ['o400', 'o422']) {
+      msgs[cid] = {id: cid, role: 'user', kind: 'text', text: '', ts: 1, status: 'sending', cid,
+        sendPct: 0} as CycEngineMessage;
+      s.messages.push(msgs[cid]);
+    }
+    const bad = Object.assign(new Error('bad'), {status: 400});
+    conn = plantConn('connected', fakeClient({transferBegin: vi.fn(async () => Promise.reject(bad))}));
+    vi.mocked(clipVault.get).mockResolvedValue({blob: twoChunkBlob('video/mp4')} as never);
+    seed(row({key: 'k400', blobKey: 'k400', kind: 'upload', ownerCid: 'o400', mime: 'video/mp4'}));
+    await flush();
+    expect(store.get('k400')!.refused).toBe('the engine refused this file (400)');
+    expect(msgs.o400).toMatchObject({status: 'failed', sendGone: true,
+      failReason: 'the engine refused this file (400)'});
+    expect(msgs.o400.sendPct).toBeUndefined();
+
+    store.clear();
+    conns.length = 0;
+    conn = plantConn('connected', fakeClient({
+      transferFinish: vi.fn(async () => ({ok: false, status: 422, body: {error: 'hash mismatch'}}))
+    }));
+    seed(row({key: 'k422', blobKey: 'k422', kind: 'upload', ownerCid: 'o422', mime: 'video/mp4'}));
+    await flush();
+    expect(store.get('k422')!.refused).toBe('the file arrived damaged (checksum mismatch)');
+    expect(msgs.o422).toMatchObject({status: 'failed', sendGone: true});
+    expect(outboxFailed).toEqual(['o400', 'o422']);
   });
 
   test('404 on PUT is NOT gone: the app forgets the id and begins again from zero', async () => {
@@ -1734,5 +1769,158 @@ describe('transfer begin hash', () => {
       for (let o = 0; o < n; o += 37) h.update(arr.subarray(o, Math.min(n, o + 37)));
       expect(h.hex(), `n=${n} in 37-byte pieces`).toBe(want);
     }
+  });
+});
+
+// BIG FILES (2026-12-12). The owner's 1479528411-byte phone video spent 22 s
+// copying into the vault and 57 s hashing under "sending 0%", then the engine
+// refused it at begin (413, 1 GiB cap) and the bubble lost its cancel X and
+// showed no reason: a refused upload that looked stuck. The cap is 2 GiB now;
+// a file over it is refused before any copy or hash, and while a legal big
+// file is being prepared its bubble says so and stays cancellable, with the
+// cancel stopping the work.
+describe('big files: the cap, the preparing phase, the cancel', () => {
+  const GiB = 1024 * 1024 * 1024;
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.clearAllMocks();
+    store.clear();
+    outboxFailed.length = 0;
+    sessions.clear();
+    conns.length = 0;
+    __resetForTest();
+    sync.__resetLiveForTest();
+    vi.mocked(clipVault.park).mockImplementation(async () => 'k');
+    plantSession();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    sessions.clear();
+  });
+
+  function bubble(cid: string): CycEngineMessage {
+    const m = {id: 'm-' + cid, role: 'user', kind: 'text', text: '', ts: 1, status: 'sending', cid,
+      sendPct: 0, sendPrep: true} as CycEngineMessage;
+    sessions.get(SID)!.messages.push(m);
+    return m;
+  }
+
+  // A blob of any declared size whose reads are tiny and counted: a 2 GiB file
+  // without 2 GiB of test memory. `onSlice` runs at each slice read.
+  function sizedBlob(size: number, onSlice?: (n: number) => void): Blob & {reads: number} {
+    const b = {size, type: 'video/mp4', reads: 0} as unknown as Blob & {reads: number};
+    (b as unknown as {slice: Blob['slice']}).slice = () => {
+      b.reads++;
+      onSlice?.(b.reads);
+      return readableBlob(new Uint8Array(16), '');
+    };
+    return b;
+  }
+
+  function deferred<T>() {
+    let resolve!: (v: T) => void;
+    const promise = new Promise<T>((r) => (resolve = r));
+    return {promise, resolve};
+  }
+
+  test('over 2 GiB is refused at enqueue: no vault copy, no hash, the row and the bubble failed with the sizes', async () => {
+    const m = bubble('own-over');
+    const blob = sizedBlob(2 * GiB + 1);
+    enqueue(blob, {key: 'k-over', sessionId: SID, kind: 'upload', ownerCid: 'own-over', name: 'v.mp4'});
+    expect(await enqueued('k-over')).toBe(true);
+    expect(vi.mocked(clipVault.park)).not.toHaveBeenCalled();
+    expect(blob.reads, 'not one slice was read for a hash').toBe(0);
+    expect(store.get('k-over')).toMatchObject({state: 'gone', size: 2 * GiB + 1,
+      refused: 'File too large: over the 2 GB limit'});
+    expect(m).toMatchObject({status: 'failed', sendGone: true,
+      failReason: 'File too large: over the 2 GB limit'});
+    expect(m.sendPct).toBeUndefined();
+    expect(m.sendPrep).toBeUndefined();
+    expect(outboxFailed).toEqual(['own-over']);
+  });
+
+  test('exactly 2 GiB, and the 1479528411-byte video, are parked, hashed and queued', async () => {
+    for (const [key, size] of [['k-2g', 2 * GiB], ['k-s20', 1479528411]] as const) {
+      const blob = sizedBlob(size);
+      enqueue(blob, {key, sessionId: SID, kind: 'upload', ownerCid: 'own-' + key, name: 'v.mp4'});
+      await enqueued(key);
+      expect(store.get(key)).toMatchObject({state: 'queued', size});
+      expect(blob.reads).toBe(Math.ceil(size / (4 * 1024 * 1024)));
+    }
+    expect(vi.mocked(clipVault.park)).toHaveBeenCalledTimes(2);
+  });
+
+  test('the refusal copy: sizes as the card prints them, "over" when the size rounds to the limit', async () => {
+    const {tooLargeCopy, KIND_CAP} = await import('../engine/transfers/caps');
+    expect(KIND_CAP.upload).toBe(2 * GiB);
+    expect(KIND_CAP['user-audio']).toBe(300 * 1024 * 1024);
+    expect(tooLargeCopy(1479528411, GiB)).toBe('File too large: 1.38 GB, limit 1 GB');
+    expect(tooLargeCopy(2500000000, 2 * GiB)).toBe('File too large: 2.33 GB, limit 2 GB');
+    expect(tooLargeCopy(2 * GiB + 1, 2 * GiB)).toBe('File too large: over the 2 GB limit');
+  });
+
+  test('preparing: the bubble says so while any file of it is parking or hashing, then shows progress', async () => {
+    const m = bubble('own-prep');
+    delete m.sendPrep;
+    const parks = [deferred<string>(), deferred<string>()];
+    let i = 0;
+    vi.mocked(clipVault.park).mockImplementation(() => parks[i++].promise);
+    enqueue(twoChunkBlob('video/mp4'), {key: 'k-p1', sessionId: SID, kind: 'upload', ownerCid: 'own-prep'});
+    enqueue(twoChunkBlob('image/png'), {key: 'k-p2', sessionId: SID, kind: 'upload', ownerCid: 'own-prep'});
+    expect(m.sendPrep).toBe(true);
+    parks[0].resolve('k-p1');
+    await enqueued('k-p1');
+    expect(store.get('k-p1')?.state).toBe('queued');
+    expect(m.sendPrep, 'one file is still being prepared').toBe(true);
+    parks[1].resolve('k-p2');
+    await enqueued('k-p2');
+    expect(m.sendPrep).toBeUndefined();
+    expect(m.sendPct).toBe(0);
+  });
+
+  test('a cancel while preparing stops the hash at the next slice, writes no row and releases the copy', async () => {
+    const m = bubble('own-cx');
+    const blob = sizedBlob(3 * 4 * 1024 * 1024, (n) => {
+      if (n === 1) cancel('own-cx');
+    });
+    enqueue(blob, {key: 'k-cx', sessionId: SID, kind: 'upload', ownerCid: 'own-cx'});
+    expect(await enqueued('k-cx')).toBe(false);
+    expect(blob.reads, 'the hash stopped after the slice in hand').toBe(1);
+    expect(store.has('k-cx')).toBe(false);
+    expect(vi.mocked(clipVault.release)).toHaveBeenCalledWith(
+      'k-cx',
+      expect.any(String),
+      expect.anything(),
+      {byTransfer: true}
+    );
+    expect(m.sendPrep).toBeUndefined();
+  });
+
+  test('a sibling refused while a file is parking: that file is abandoned; one refused before: never parked', async () => {
+    const m = bubble('own-sib');
+    const park = deferred<string>();
+    vi.mocked(clipVault.park).mockImplementationOnce(() => park.promise);
+    enqueue(twoChunkBlob('video/mp4'), {key: 'k-ok', sessionId: SID, kind: 'upload', ownerCid: 'own-sib'});
+    enqueue(sizedBlob(3 * GiB), {key: 'k-big', sessionId: SID, kind: 'upload', ownerCid: 'own-sib'});
+    expect(m.status).toBe('failed');
+    park.resolve('k-ok');
+    expect(await enqueued('k-ok')).toBe(false);
+    expect(store.has('k-ok')).toBe(false);
+
+    enqueue(twoChunkBlob('video/mp4'), {key: 'k-late', sessionId: SID, kind: 'upload', ownerCid: 'own-sib'});
+    await flush();
+    expect(store.has('k-late')).toBe(false);
+    expect(vi.mocked(clipVault.park)).toHaveBeenCalledTimes(1);
+  });
+
+  test('the vault refusing the copy fails the attachment with that reason, before any hash', async () => {
+    const m = bubble('own-q');
+    vi.mocked(clipVault.park).mockResolvedValueOnce(null);
+    const blob = sizedBlob(5 * 1024 * 1024);
+    enqueue(blob, {key: 'k-q', sessionId: SID, kind: 'upload', ownerCid: 'own-q'});
+    expect(await enqueued('k-q')).toBe(false);
+    expect(blob.reads).toBe(0);
+    expect(store.get('k-q')).toMatchObject({state: 'gone', refused: 'Could not store the file on this device'});
+    expect(m).toMatchObject({status: 'failed', sendGone: true, failReason: 'Could not store the file on this device'});
   });
 });

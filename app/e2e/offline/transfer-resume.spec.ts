@@ -1,6 +1,7 @@
 import {test, expect, type Page} from '@playwright/test';
 import {bootPinned, evidenceShot} from './rig';
 import {startTransferEngine, sessionIdFor, CHAT, CHUNK, type TransferEngine} from './transferEngine';
+import {intentRows} from './offlineKit';
 
 // Lane A, end to end in a real browser over the real sealed tunnel: a voice note
 // of any size gets through on a link that flaps, resumes from its acked chunks
@@ -201,6 +202,40 @@ async function sendImages(
       return {localId, shas: [a.sha, b.sha], sizes: [a.file.size, b.file.size]};
     },
     {s: sessionId, side}
+  );
+}
+
+// One document attachment of `size` bytes (deterministic bytes) sent as one
+// message through the store, exactly as the composer's press does.
+async function sendDoc(page: Page, sessionId: string, size: number, name: string): Promise<number> {
+  return page.evaluate(
+    ({s, size, name}) => {
+      const bytes = new Uint8Array(size);
+      for (let i = 0; i < size; i++) bytes[i] = (i * 31 + 5) & 0xff;
+      const file = new File([bytes], name, {type: 'video/mp4'});
+      const store = (
+        window as unknown as {
+          __cycStore: {
+            sendAttachments(
+              id: string,
+              o: {
+                text: string;
+                wireText: string;
+                files: {key: string; file: File; name: string; mime: string; at: number; wireAt: number}[];
+                words: string[];
+              }
+            ): number;
+          };
+        }
+      ).__cycStore;
+      return store.sendAttachments(s, {
+        text: '',
+        wireText: '',
+        files: [{key: crypto.randomUUID(), file, name, mime: file.type, at: 0, wireAt: 0}],
+        words: []
+      });
+    },
+    {s: sessionId, size, name}
   );
 }
 
@@ -452,6 +487,56 @@ for (const [layout, width, height] of LAYOUTS) {
       expect(engine.putCount()).toBe(finishesA);
       // and it stays failed (does not silently flip back to sending).
       await expect(failed(page)).toHaveCount(1);
+    } finally {
+      await engine.close();
+    }
+  });
+
+  // 2026-12-12, the owner's phone: an attachment the engine refused (413 at
+  // begin, over the cap) lost its cancel X and showed no reason, only a red
+  // tick, and came back the same way on every reload: a rejected upload that
+  // looked stuck. Its bubble names the reason, keeps it across a reload, and
+  // its X removes it for good.
+  test(`a refused attachment says why, survives a reload, and its X removes it for good (${layout})`, async ({
+    page
+  }) => {
+    test.setTimeout(90_000);
+    const engine: TransferEngine = await startTransferEngine({capOverride: {upload: 256 * 1024}});
+    const port = engine.port;
+    const sid = sessionIdFor(port);
+    const line = page.locator('.cyc-message.cyc-msg-failed .cyc-attach-send-failed');
+    try {
+      await bootPinned(page, port, {size: {width, height}});
+      await openChat(page);
+      await tuneWorker(page);
+
+      await sendDoc(page, sid, 1 * MiB, 'clip.mp4'); // over the 256 KiB test cap
+      await expect(failed(page)).toHaveCount(1, {timeout: 30_000});
+      await expect(line).toHaveText('File too large: 1 MB, limit 256 KB');
+      await expect(progress(page)).toHaveCount(0);
+      await expect(line.locator('.cyc-send-remove')).toBeVisible();
+      await shot(page, `${layout}-attach-refused`);
+
+      await page.reload();
+      await page.waitForSelector('.cyc-session-entry', {timeout: 20_000});
+      await openChat(page);
+      await expect(line).toHaveText('File too large: 1 MB, limit 256 KB', {timeout: 10_000});
+      await shot(page, `${layout}-attach-refused-reloaded`);
+
+      await line.locator('.cyc-send-remove').click();
+      await expect(failed(page)).toHaveCount(0);
+      // The removal reached the disk: no intent row is left to repaint it. (The
+      // intent store's delete is asynchronous; a navigation in the same few
+      // milliseconds as the tap can still beat it, as for any intent.)
+      await expect
+        .poll(async () => (await intentRows(page)).filter((r) => r.kind === 'send-files'), {timeout: 5_000})
+        .toEqual([]);
+      await page.reload();
+      await page.waitForSelector('.cyc-session-entry', {timeout: 20_000});
+      await openChat(page);
+      await page.waitForTimeout(1_000);
+      await expect(failed(page)).toHaveCount(0);
+      expect(engine.utterances()).toHaveLength(0);
     } finally {
       await engine.close();
     }

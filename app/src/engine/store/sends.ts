@@ -142,6 +142,32 @@ export function discardSend(cid: string) {
   transfers.cancel(cid);
 }
 
+// The user removed a failed send (the X on a failed attachment's line, or
+// Delete in the bubble's menu). Before, Delete only spliced the row out of
+// memory: its failed intent stayed on disk and the bubble came back on the
+// next reload. Now the intent goes and every transfer row it owned with it
+// (discardSend), then the row. Only a failed send of this device: a delivered
+// row or one still sending is not this function's (false, nothing changed).
+export function removeFailedSend(sessionId: string, localId: string): boolean {
+  const s = sessions.get(sessionId);
+  if (!s) return false;
+  const i = s.messages.findIndex((m) => m.id === localId);
+  if (i < 0) return false;
+  const m = s.messages[i] as CycEngineMessage;
+  if (m.role !== 'user' || m.status !== 'failed' || !m.cid) return false;
+  discardSend(m.cid);
+  s.messages.splice(i, 1);
+  cyclog('send.removed', {
+    session: sessionId,
+    localId,
+    cid: m.cid,
+    reason: m.failReason,
+    why: 'the user removed a failed send; its intent and transfer rows go with it, so a reload does not bring it back'
+  });
+  notifyNow();
+  return true;
+}
+
 // A send whose durable row never reached disk is kept in the composer box (the
 // retry surface). Its optimistic thread bubble would then show the same message
 // a second time, stuck pending (the "sending 0%" attachment bubble on a weak
@@ -272,6 +298,14 @@ function paintSend(intent: Intent): boolean {
     msg.upload = files[0];
     if (files.length > 1) msg.uploads = files;
     if (msg.status === 'sending') msg.sendPct = 0;
+    // A file of it was refused for good (its gone row is on disk until the
+    // message is removed): the reload paints the same no-retry failed line.
+    if (
+      msg.status === 'failed' &&
+      entry.transferKeys.some((k) => transfers.rowOf(k)?.state === 'gone')
+    ) {
+      msg.sendGone = true;
+    }
   }
   if (entry.replyTo) msg.replyTo = entry.replyTo;
   if (entry.wordsPending) msg.wordsPending = true;
@@ -462,6 +496,7 @@ export function retrySend(sessionId: string, localId: string) {
   intents.renew(m.cid);
   m.status = 'sending';
   delete m.failReason;
+  delete m.sendGone;
   notifyNow();
   drain.requeue(m.cid);
 }

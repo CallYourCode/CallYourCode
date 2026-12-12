@@ -970,6 +970,7 @@ export {
   sendTaken,
   sendSettles,
   withdrawSend,
+  removeFailedSend,
   engineCan,
   voiceEngineHealthy
 } from './store/sends';

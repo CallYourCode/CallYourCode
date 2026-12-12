@@ -217,6 +217,26 @@ describe('menu contents', () => {
     line.dispatchEvent(new MouseEvent('click', {bubbles: true}));
     expect(deps.cancelSend).toHaveBeenCalledTimes(1);
   });
+  test("the X on a failed attachment's line removes that row; a refused file's menu offers no retry", () => {
+    const {api, deps, session} = mk();
+    const gone = {id: '1', role: 'user', kind: 'text', text: '', ts: 1, status: 'failed',
+      sendGone: true, failReason: 'File too large: 1.38 GB, limit 1 GB'} as unknown as CycMessage;
+    session.messages[0] = gone;
+    const bubble = messageFor(1);
+    const x = document.createElement('button');
+    x.className = 'cyc-send-remove';
+    bubble.append(x);
+    deps.messageListInner.append(bubble);
+    x.dispatchEvent(new MouseEvent('click', {bubbles: true}));
+    expect(deps.removeMessage).toHaveBeenCalledWith(session, gone);
+    expect(opened).toHaveLength(0);
+    api.openMessageMenu(messageFor(1), AT);
+    expect(opened[0]!.map((i) => i.text)).toEqual(['Reply', 'Delete']);
+    // Inert once the store no longer calls the row failed.
+    gone.status = 'sending';
+    x.dispatchEvent(new MouseEvent('click', {bubbles: true}));
+    expect(deps.removeMessage).toHaveBeenCalledTimes(1);
+  });
   test('service messageNodes (no data-cyc-message-key) and unknown message ids open nothing', () => {
     const {api} = mk();
     api.openMessageMenu(document.createElement('div'), AT);

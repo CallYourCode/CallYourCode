@@ -21,7 +21,7 @@ export const CHAT = 'xferchat';
 
 const CAP: Record<string, number> = {
   'user-audio': 300 * 1024 * 1024,
-  upload: 1024 * 1024 * 1024
+  upload: 2 * 1024 * 1024 * 1024
 };
 
 export type TransferEngine = {

@@ -87,7 +87,7 @@ vi.mock('../engine/transfers/worker', () => ({
   allRows: () => [...shared.rows.values()],
   heldKeys: () => new Set<string>(),
   prune: () => 0,
-  cancel: () => 0,
+  cancel: vi.fn(() => 0),
   hydrateTransfers: async () => [...shared.rows.values()]
 }));
 
@@ -103,7 +103,10 @@ import {sendAttachments, wordsMarker, __resetForTest} from '../engine/store/atta
 import {
   discardSend,
   hydrateSends,
+  paintPendingSends,
+  removeFailedSend,
   retrySend,
+  sendText,
   settleSend,
   __resetForTest as resetSends
 } from '../engine/store/sends';
@@ -253,6 +256,8 @@ describe('attachments over the transfer queue', () => {
     const m = s.messages.find((x) => x.id === id) as CycEngineMessage;
     expect(m.status).toBe('sending');
     expect(m.sendPct).toBe(0);
+    // Nothing moves until the files are copied and hashed: "preparing".
+    expect(m.sendPrep).toBe(true);
     expect(m.wordsPending).toBe(true);
     // Placeholders: the transfer key stands in for the uploadId until finish.
     expect(m.uploads?.map((u) => u.uploadId)).toEqual(['k-a', 'k-b']);
@@ -358,12 +363,16 @@ describe('attachments over the transfer queue', () => {
     const m = s.messages.find((x) => x.id === id) as CycEngineMessage;
     await flush();
     rows.get('k-b')!.state = 'gone';
+    rows.get('k-b')!.refused = 'File too large: 2.33 GB, limit 2 GB';
     finish('k-a', 'up-A');
     await flush();
     expect(planted.sent).toHaveLength(0);
     expect(m.status).toBe('failed');
-    expect(m.failReason).toContain('k-b');
+    // The refusal's own words, never an internal transfer key.
+    expect(m.failReason).toBe('File too large: 2.33 GB, limit 2 GB');
+    expect(m.sendGone).toBe(true);
     expect(m.sendPct).toBeUndefined();
+    expect(m.sendPrep).toBeUndefined();
     expect(intents.get(m.cid!)?.state).toBe('failed');
 
     retrySend(s.id, id);
@@ -516,6 +525,54 @@ describe('attachments over the transfer queue', () => {
     expect(intents.get(cid)?.state).toBe('failed');
     expect(transfers.enqueue).not.toHaveBeenCalled();
     expect(planted.sent).toHaveLength(0);
+  });
+
+  // The owner's case (2026-12-12): a file refused for good. Its bubble names
+  // the reason through every reload, never holds a later send, never sits
+  // under messages sent after it, and goes for good when removed.
+  test('a refused file: reason across reloads, later sends unblocked, removal is durable', async () => {
+    const big = new File([new Uint8Array(10)], 'video.mp4', {type: 'video/mp4'});
+    const id = sendAttachments(s.id, {
+      text: '',
+      wireText: '',
+      files: [{key: 'k-v', file: big, name: big.name, mime: big.type, at: 0, wireAt: 0}],
+      words: []
+    });
+    const m = s.messages.find((x) => x.id === id) as CycEngineMessage;
+    const cid = m.cid!;
+    await flush();
+    rows.get('k-v')!.state = 'gone';
+    rows.get('k-v')!.refused = 'File too large: 1.38 GB, limit 1 GB';
+    drain.kick(KEY);
+    await flush();
+    expect(m).toMatchObject({status: 'failed', sendGone: true,
+      failReason: 'File too large: 1.38 GB, limit 1 GB'});
+    expect(intents.get(cid)).toMatchObject({state: 'failed', lastError: 'File too large: 1.38 GB, limit 1 GB'});
+
+    // A later message is not held behind it.
+    const later = sendText(s.id, 'next one');
+    await flush();
+    expect(planted.sent).toHaveLength(1);
+    expect(planted.sent[0][1]).toBe('next one');
+    expect(later).toBeTruthy();
+
+    // A reload paints the same failed-for-good bubble from disk.
+    s.messages.splice(0, s.messages.length);
+    paintPendingSends(s.id);
+    const again = s.messages.find((x) => (x as CycEngineMessage).cid === cid) as CycEngineMessage;
+    expect(again).toMatchObject({status: 'failed', sendGone: true,
+      failReason: 'File too large: 1.38 GB, limit 1 GB'});
+
+    // Removed: the intent and its transfer rows go, and no reload brings it back.
+    expect(removeFailedSend(s.id, again.id)).toBe(true);
+    expect(intents.get(cid)).toBeUndefined();
+    expect(vi.mocked(transfers.cancel)).toHaveBeenCalledWith(cid);
+    expect(s.messages.some((x) => (x as CycEngineMessage).cid === cid)).toBe(false);
+    paintPendingSends(s.id);
+    expect(s.messages.some((x) => (x as CycEngineMessage).cid === cid)).toBe(false);
+    // Only a failed send is removed this way.
+    const sending = s.messages.find((x) => x.text === 'next one')!;
+    expect(removeFailedSend(s.id, sending.id)).toBe(false);
   });
 
   test('reload with kept bytes that can no longer be read: failed, not waiting forever', async () => {

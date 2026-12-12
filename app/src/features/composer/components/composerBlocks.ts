@@ -22,6 +22,7 @@ import {WebAudioClip} from '../../../audio/webAudioClip';
 import {isHeic, heicToJpegForUpload} from '@/features/media/heic';
 import {cyclog} from '@/shared/logging';
 import {toast} from '../../../components/widgets';
+import {KIND_CAP, overCap, tooLargeCopy} from '@/engine/transfers/caps';
 import {
   COMPOSER_ICON_TRANSITION,
   type ComposerBlock,
@@ -626,7 +627,22 @@ export function createComposerBlocks(deps: ComposerBlocksDeps) {
     );
   };
 
+  // The one intake every picked, pasted, dropped or page-attached file goes
+  // through. A file over the attachment cap is refused HERE, at once, with the
+  // size and the limit: staged, it was copied whole into the composition vault,
+  // then into the transfer vault and hashed (a minute and more on a phone),
+  // only for the engine to refuse it at begin (1.38 GB, 2026-12-12).
   const stage = (f: File, fromPage?: {label: string; page: string}) => {
+    if (overCap(f.size, 'upload')) {
+      cyclog('attach.too-large', {
+        bytes: f.size,
+        cap: KIND_CAP.upload,
+        type: f.type,
+        why: "over the engine's attachment cap: refused before any vault copy or hash"
+      });
+      toast(tooLargeCopy(f.size, KIND_CAP.upload), 6000);
+      return;
+    }
     const st: Staged = {file: f, upload: null, progress: 0, done: false, error: null, fromPage};
     blocks.push({kind: 'attach', staged: st});
 

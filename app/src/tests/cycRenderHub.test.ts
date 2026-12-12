@@ -660,6 +660,31 @@ describe('render-heat: coarse list-row version (fix #2)', () => {
     expect(chatPaints(cs)).toBe(cp + 2);
   });
 
+  // 2026-12-12: the gate held an upload's progress line at its first value
+  // ("sending 1%") while the 2 GB file moved; only a reload showed the real
+  // percentage. The number (and the preparing phase) draws the transcript; a
+  // tick inside the same whole percent does not.
+  test("an upload's progress draws the transcript per whole percent and at the end of preparing", () => {
+    const {hub, cs} = mk();
+    const up = msg({id: 2, ts: 2000, role: 'user', text: '', status: 'sending', sendPct: 0,
+      sendPrep: true} as never) as {sendPct?: number; sendPrep?: boolean};
+    openList([row({title: {text: 'Claude', detail: null}, messages: [msg(), up]})]);
+    hub.render(true);
+    const cp = chatPaints(cs);
+    delete up.sendPrep;
+    fake.version = 'v2';
+    hub.render(true);
+    expect(chatPaints(cs), 'preparing ended: the line reads "sending 0%" now').toBe(cp + 1);
+    up.sendPct = 0.004;
+    fake.version = 'v3';
+    hub.render(true);
+    expect(chatPaints(cs), 'still 0%: nothing to draw').toBe(cp + 1);
+    up.sendPct = 0.4;
+    fake.version = 'v4';
+    hub.render(true);
+    expect(chatPaints(cs)).toBe(cp + 2);
+  });
+
   test('a row reorder DOES repaint the list (order-sensitive surface join)', () => {
     const {hub, list} = mk();
     const a = row({id: 's1'});

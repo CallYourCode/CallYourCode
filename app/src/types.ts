@@ -90,10 +90,21 @@ export type CycMessage = {
   // absent, the bubble paints its generic failed copy.
   failReason?: string;
 
+  // A failed attachment send that retry cannot help: a file was refused for
+  // good (over the size cap, the engine's 400/422) or its bytes are gone from
+  // this device. The bubble names the reason and offers removal, not a retry.
+  sendGone?: boolean;
+
   // Progress of an in-flight resumable transfer for this send, 0..1 (acked
   // chunks over total). Painted on the pending bubble as "sending NN%"; cleared
   // once the transfer finishes and the message is on its way.
   sendPct?: number;
+
+  // The send's files are still being copied into this device's vault and
+  // hashed (seconds per GB on a phone): nothing has moved yet, so the progress
+  // line says "preparing", not "sending 0%". Cleared once every file's
+  // transfer row is written (transfers/worker.ts enqueue).
+  sendPrep?: boolean;
 
   // The clipVault key (== cid) under which this voice note's recorded bytes are
   // kept while its upload is in flight or failed. Present only on a voice note

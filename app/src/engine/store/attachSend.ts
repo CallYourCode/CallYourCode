@@ -162,7 +162,11 @@ export function sendAttachments(sessionId: string, opts: AttachSendOpts): string
     ts: Date.now(),
     status: 'sending',
     cid,
-    sendPct: 0
+    sendPct: 0,
+    // Nothing moves until every file is copied into the vault and hashed
+    // (seconds per GB on a phone): the line says so until the worker's rows are
+    // written (transfers/worker.ts paintPrep), then shows the real progress.
+    sendPrep: true
   });
   setUploads(
     msg,
@@ -456,12 +460,16 @@ async function readable(blob: Blob): Promise<boolean> {
   }
 }
 
-function failAttach(payload: SendPayload, why: string): {failed: string} {
+// `gone`: retry cannot help (a file refused for good, or its bytes gone from
+// this device); the bubble offers removal instead of a retry.
+function failAttach(payload: SendPayload, why: string, gone = false): {failed: string} {
   const m = findByCid(payload.sessionId, payload.cid);
   if (m) {
     m.status = 'failed';
     m.failReason = why;
+    if (gone) m.sendGone = true;
     delete m.sendPct;
+    delete m.sendPrep;
   }
   cyclog('attach.failed', {cid: payload.cid, session: payload.sessionId, why});
   notifyNow();
@@ -484,10 +492,18 @@ drain.registerExecutor('send-files', async (intent: Intent): Promise<DrainOutcom
   const rows: TransferRow[] = [];
   let missing = 0;
   let moving = false;
+  // A file refused for good fails the whole message with the refusal's own
+  // words (the size cap, the engine's 400/422), the same words a reload paints.
+  const refused = keys.map((k) => transfers.rowOf(k)).filter((r) => r?.state === 'gone');
+  if (refused.length) {
+    return failAttach(
+      payload,
+      refused.find((r) => r?.refused)?.refused ?? 'the engine refused a file of this message',
+      true
+    );
+  }
   for (const k of keys) {
     const row = transfers.rowOf(k);
-    if (row?.state === 'gone')
-      return failAttach(payload, `attachment ${k} was refused definitively`);
     if (row?.state === 'done') {
       rows.push(row);
       continue;
@@ -551,7 +567,10 @@ drain.registerExecutor('send-files', async (intent: Intent): Promise<DrainOutcom
   if (missing) {
     return failAttach(
       payload,
-      `${missing} attachment(s) have neither a transfer row nor kept bytes`
+      missing === 1
+        ? 'the file is no longer on this device'
+        : `${missing} files are no longer on this device`,
+      true
     );
   }
   if (moving) {

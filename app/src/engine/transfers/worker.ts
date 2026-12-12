@@ -5,6 +5,7 @@ import {cyclog} from '@/shared/logging';
 import {expBackoff} from '@/shared/backoff';
 import {Sha256} from './sha256';
 import {PutWindow} from './putWindow';
+import {KIND_CAP, overCap, tooLargeCopy} from './caps';
 import {EngineOffline} from '../contract';
 import {putImage} from '../../features/media/imageCache';
 import * as drain from '../sync/drain';
@@ -63,12 +64,28 @@ function windowOf(client: TransferClient): PutWindow {
 // dir), and the right move is to begin again from zero.
 const GONE_STATUSES = new Set([400, 413, 422]);
 
-// The engine's size caps per kind (routes/transfer.ts CAP: /user-audio 300 MB,
-// /upload 2 GiB), for the failed bubble's reason when a 413 names no `max`.
-const KIND_CAP: Record<TransferRow['kind'], number> = {
-  'user-audio': 300 * 1024 * 1024,
-  upload: 2 * 1024 * 1024 * 1024
-};
+// A definitive refusal in the bubble's words, kept on the row so a reload
+// paints the same reason. A 413 names the cap: the engine's own `max` when it
+// sent one, else the known cap for the kind. An attachment names its size and
+// the limit, as the composer's own refusal does (caps.ts), and every other
+// refusal of an attachment says what happened too, so a refused file never
+// reads like a stuck one. A voice note keeps its short "too large (over
+// 300 MB)" and its own generic copy for the rest (audioMessages.ts).
+function refusalCopy(
+  row: TransferRow,
+  status: number | undefined,
+  err: unknown
+): string | undefined {
+  if (status === 413) {
+    const cap = maxOf(err) ?? KIND_CAP[row.kind];
+    return row.kind === 'upload'
+      ? tooLargeCopy(row.size, cap)
+      : `too large (over ${fmtBytes(cap)})`;
+  }
+  if (row.kind !== 'upload') return undefined;
+  if (status === 422) return 'the file arrived damaged (checksum mismatch)';
+  return `the engine refused this file (${status ?? 'error'})`;
+}
 
 function fmtBytes(n: number): string {
   const trim = (v: number) => String(Math.round(v * 10) / 10);
@@ -222,6 +239,24 @@ sync.onDisconnected((engineKey) => {
 // in between (the send's own kick, or a settled edge) finds no row and no bytes
 // and must not read that as a lost recording.
 const enqueuing = new Map<string, Promise<boolean>>();
+// The message each enqueuing key belongs to (its owner cid), so the owner's
+// bubble can say "preparing" while any of its files is still parking or
+// hashing, and a cancel or a refused sibling can stop that work.
+const enqueuingOwner = new Map<
+  string,
+  {owner: string; sessionId: string; kind: TransferRow['kind']}
+>();
+// Attachment keys whose message was discarded (cancel) or refused for good (a
+// sibling gone) while they were still parking or hashing. The enqueue stops at
+// its next step, writes no row and releases what it parked: there is no
+// message left to move these bytes for. A voice note is never abandoned here:
+// its cancel waits for the row and hands the recording back to the composer.
+const abandoned = new Set<string>();
+function abandonEnqueuing(owner: string): void {
+  for (const [key, o] of enqueuingOwner) {
+    if (o.owner === owner && o.kind === 'upload') abandoned.add(key);
+  }
+}
 export function isEnqueuing(key: string): boolean {
   return enqueuing.has(key);
 }
@@ -331,8 +366,14 @@ function forgetId(row: TransferRow): void {
   rows.put(row);
 }
 
-// Store bytes first, then the row, then wake the loop. Returns the key at once;
-// never throws for a size under the engine's cap (the begin does the capping).
+// Store bytes first, then the row, then wake the loop. Returns the key at once.
+//
+// A blob over its kind's cap (caps.ts, the engine's own cap mirrored) is
+// refused HERE, before a byte is parked or hashed: the engine would refuse it
+// at begin anyway (413), after the vault copy and the hash had cost the user a
+// minute or more of "sending 0%" on a phone. The row is written gone with the
+// reason, exactly as an engine refusal leaves it, so the bubble, the intent and
+// a reload all read the same failed state.
 //
 // Idempotent per key while the key is live: a second enqueue under a key whose
 // row is queued, active or done (or still being parked) changes nothing, so two
@@ -368,37 +409,10 @@ export function enqueue(
     return key;
   }
   const mime = meta.mime || blob.type || 'application/octet-stream';
-  const written = parkAndWrite()
-    .catch((err) => {
-      cyclog('transfer.enqueue-failed', {key, session: meta.sessionId, err: String(err)});
-      return false;
-    })
-    .finally(() => {
-      enqueuing.delete(key);
-    });
-  enqueuing.set(key, written);
-  return key;
-
-  async function parkAndWrite(): Promise<boolean> {
-    await clipVault.park({
-      key,
-      cid: meta.ownerCid ?? key,
-      sessionId: meta.sessionId,
-      blob,
-      mime,
-      durationS: meta.durationS,
-      replyTo: meta.replyTo,
-      ts: meta.ts ?? Date.now(),
-      // Parked by the transfer: the composer's recovery sweep (which puts
-      // unclaimed recordings back in the box after a reload) leaves it alone,
-      // whatever the kind; the transfer row resumes it instead.
-      transfer: true,
-      // And an attachment's bytes belong to a message row, never a recording.
-      ...(meta.kind === 'upload' ? {attachment: true} : {})
-    });
-    const sha256 = await sha256hex(blob);
+  const owner = meta.ownerCid ?? key;
+  const rowOf = (sha256: string): TransferRow => {
     const now = Date.now();
-    const ok = await rows.put({
+    return {
       key,
       sessionId: meta.sessionId,
       kind: meta.kind,
@@ -415,7 +429,107 @@ export function enqueue(
       attempts: 0,
       createdAt: now,
       updatedAt: now
+    };
+  };
+  if (overCap(blob.size, meta.kind)) {
+    cyclog('transfer.too-large', {
+      key,
+      owner,
+      session: meta.sessionId,
+      kind: meta.kind,
+      bytes: blob.size,
+      cap: KIND_CAP[meta.kind],
+      why: "over the engine's cap for this kind: refused before any vault copy or hash"
     });
+    finishGone(
+      rowOf(''),
+      'over the size cap; nothing was parked or hashed',
+      refusalCopy(rowOf(''), 413, undefined)
+    );
+    return key;
+  }
+  if (meta.ownerCid && ownerRefused(meta.ownerCid)) {
+    // A sibling file of this message was refused for good already: the
+    // message cannot be sent, so this file is not prepared at all.
+    cyclog('transfer.enqueue-abandoned', {
+      key,
+      owner,
+      session: meta.sessionId,
+      step: 'start',
+      why: 'a sibling file of this message was refused for good; nothing is parked or hashed'
+    });
+    return key;
+  }
+  enqueuingOwner.set(key, {owner, sessionId: meta.sessionId, kind: meta.kind});
+  paintPrep(meta.sessionId, owner);
+  const written = parkAndWrite()
+    .catch((err) => {
+      cyclog('transfer.enqueue-failed', {key, session: meta.sessionId, err: String(err)});
+      return false;
+    })
+    .finally(() => {
+      enqueuing.delete(key);
+      enqueuingOwner.delete(key);
+      abandoned.delete(key);
+      paintPrep(meta.sessionId, owner);
+    });
+  enqueuing.set(key, written);
+  return key;
+
+  // The owner went away (cancelled, or a sibling refused) under the park or the
+  // hash: give the parked bytes back and write no row.
+  async function abandon(step: string): Promise<boolean> {
+    cyclog('transfer.enqueue-abandoned', {
+      key,
+      owner,
+      session: meta.sessionId,
+      step,
+      why: 'the message was discarded or refused while its file was still being prepared; no row is written'
+    });
+    await clipVault.release(
+      key,
+      'the message went while its file was being prepared',
+      {session: meta.sessionId},
+      {byTransfer: true}
+    );
+    return false;
+  }
+
+  async function parkAndWrite(): Promise<boolean> {
+    const parked = await clipVault.park({
+      key,
+      cid: owner,
+      sessionId: meta.sessionId,
+      blob,
+      mime,
+      durationS: meta.durationS,
+      replyTo: meta.replyTo,
+      ts: meta.ts ?? Date.now(),
+      // Parked by the transfer: the composer's recovery sweep (which puts
+      // unclaimed recordings back in the box after a reload) leaves it alone,
+      // whatever the kind; the transfer row resumes it instead.
+      transfer: true,
+      // And an attachment's bytes belong to a message row, never a recording.
+      ...(meta.kind === 'upload' ? {attachment: true} : {})
+    });
+    if (abandoned.has(key) || (meta.ownerCid && ownerRefused(meta.ownerCid)))
+      return abandon('park');
+    if (parked === null && meta.kind === 'upload') {
+      // IndexedDB refused the copy (a full disk, a quota, private mode): there
+      // is nothing a transfer could read back, so the file is refused here with
+      // that reason rather than hashed and then found missing.
+      finishGone(
+        rowOf(''),
+        'the vault refused the copy of this file',
+        'Could not store the file on this device'
+      );
+      return false;
+    }
+    const sha256 = await sha256hex(blob, () => abandoned.has(key));
+    if (sha256 === null || abandoned.has(key) || (meta.ownerCid && ownerRefused(meta.ownerCid))) {
+      return abandon('hash');
+    }
+    const ok = await rows.put(rowOf(sha256));
     cyclog('transfer.enqueued', {
       key,
       session: meta.sessionId,
@@ -427,6 +541,25 @@ export function enqueue(
     pump();
     return ok;
   }
+}
+
+// A file of this message was refused for good: its other files have nothing
+// left to move for.
+function ownerRefused(ownerCid: string): boolean {
+  return rows.all().some((r) => r.ownerCid === ownerCid && r.state === 'gone');
+}
+
+// The owner's bubble says "preparing" while any of its files is still being
+// parked or hashed, and goes back to its progress once the last row is written.
+function paintPrep(sessionId: string, owner: string): void {
+  const m = sessions.get(sessionId)?.messages.find((x) => (x as CycEngineMessage).cid === owner) as
+    CycEngineMessage | undefined;
+  if (!m || m.status !== 'sending') return;
+  const prep = [...enqueuingOwner.values()].some((o) => o.owner === owner);
+  if (!!m.sendPrep === prep) return;
+  if (prep) m.sendPrep = true;
+  else delete m.sendPrep;
+  notifyNow();
 }
 
 // Blob -> ArrayBuffer, cross-environment: real browsers have Blob.arrayBuffer;
@@ -446,9 +579,14 @@ function blobBytes(blob: Blob): Promise<ArrayBuffer> {
 // two to four gigabytes for a 2 GiB attachment; slices keep it at a few megabytes.
 export const HASH_SLICE = 4 * 1024 * 1024;
 
-export async function sha256hex(blob: Blob): Promise<string> {
+// `stop` is asked between slices: true ends the hash early (null), so a send
+// cancelled a minute into a big file's hash stops reading it at once.
+export async function sha256hex(blob: Blob): Promise<string>;
+export async function sha256hex(blob: Blob, stop: () => boolean): Promise<string | null>;
+export async function sha256hex(blob: Blob, stop?: () => boolean): Promise<string | null> {
   const h = new Sha256();
   for (let off = 0; off < blob.size; off += HASH_SLICE) {
+    if (stop?.()) return null;
     const end = Math.min(off + HASH_SLICE, blob.size);
     h.update(new Uint8Array(await blobBytes(blob.slice(off, end))));
   }
@@ -520,13 +658,11 @@ async function runTransfer(key: string): Promise<void> {
     if (dropped(row)) return; // cancelled: nothing to write back, nothing to retry
     const status = statusOf(err);
     if (isGone(status) || (err as StepError)?.fronted) {
-      // A 413 names the cap it was over: the bubble shows that reason, from
-      // the engine's own `max` when it sent one, else the known cap for the kind.
-      const refused =
-        status === 413
-          ? `too large (over ${fmtBytes(maxOf(err) ?? KIND_CAP[row.kind])})`
-          : undefined;
-      finishGone(row, `the engine refused with ${status}; retry cannot help`, refused);
+      finishGone(
+        row,
+        `the engine refused with ${status}; retry cannot help`,
+        refusalCopy(row, status, err)
+      );
       return;
     }
     if (isNotFound(status)) {
@@ -769,8 +905,12 @@ function finishGone(row: TransferRow, why: string, refused?: string): void {
     m.status = 'failed';
     // A voice note's copy is released with the row: retry cannot bring it back.
     if (row.kind === 'user-audio') m.clipLost = true;
+    // An attachment's copy is released too: the bubble offers removal, not a
+    // retry that would only be refused again.
+    else m.sendGone = true;
     if (refused) m.failReason = refused;
     delete m.sendPct;
+    delete m.sendPrep;
     notifyNow();
   }
   cyclog('transfer.gone', {key: row.key, owner, session: row.sessionId, why});
@@ -780,8 +920,10 @@ function finishGone(row: TransferRow, why: string, refused?: string): void {
   drain.fail(owner, refused ?? why);
   void clipVault.release(row.blobKey, why, {session: row.sessionId}, {byTransfer: true});
   // The message is definitively failed: its queued siblings have nothing left
-  // to move for (a sibling already in flight finishes on its own, harmlessly).
+  // to move for (a sibling already in flight finishes on its own, harmlessly),
+  // and a sibling still being prepared stops at its next step.
   if (row.ownerCid) {
+    abandonEnqueuing(row.ownerCid);
     for (const r of rows.all()) {
       if (r.ownerCid !== row.ownerCid || r.key === row.key || r.state !== 'queued') continue;
       clearBackoff(r.key);
@@ -889,6 +1031,8 @@ export function prune(cid: string): number {
 // its engine is live; a DELETE that never lands is the engine sweeper's to
 // clean. Done and gone rows released their bytes already and go like prune.
 export function cancel(cid: string): number {
+  // A file of this message still parking or hashing stops at its next step.
+  abandonEnqueuing(cid);
   let removed = 0;
   for (const r of rows.all()) {
     if (ownerOf(r) !== cid) continue;
@@ -976,6 +1120,8 @@ export function __resetForTest(): void {
   for (const set of inflight.values()) for (const ctl of set) ctl.abort();
   inflight.clear();
   active.clear();
+  enqueuingOwner.clear();
+  abandoned.clear();
   resultHandlers.clear();
   hydration = null;
 }

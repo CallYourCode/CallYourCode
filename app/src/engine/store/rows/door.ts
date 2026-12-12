@@ -94,11 +94,32 @@ export function applyProjection(sessionId: string): boolean {
   if (lastSig.get(sessionId) === sig) return false;
   lastSig.set(sessionId, sig);
   s.messages = pending.length
-    ? [...(messages as CycEngineMessage[]), ...pending]
+    ? overlay(messages as CycEngineMessage[], pending)
     : (messages as CycEngineMessage[]);
   s.events = events;
   s.gaps = gaps.length ? gaps : undefined;
   return true;
+}
+
+// The pending overlay on the projected rows. A send still on its way rides the
+// tail: the engine will append it there. A FAILED send never lands, so it
+// keeps its own place by its timestamp: appended at the tail it sat under
+// every row delivered after it (a refused upload under the owner's next
+// message, chat.order.broken on his phone, 2026-12-12), and the chat no
+// longer read oldest to newest (SYNC-CONTRACT R8).
+function overlay(messages: CycEngineMessage[], pending: CycEngineMessage[]): CycEngineMessage[] {
+  const out = [...messages];
+  const moving: CycEngineMessage[] = [];
+  for (const p of pending) {
+    if (p.status !== 'failed') {
+      moving.push(p);
+      continue;
+    }
+    let i = out.length;
+    while (i > 0 && out[i - 1].ts > p.ts) i--;
+    out.splice(i, 0, p);
+  }
+  return moving.length ? out.concat(moving) : out;
 }
 
 // The open chat's known holes as list markers (kind 'gap'), supplied by the

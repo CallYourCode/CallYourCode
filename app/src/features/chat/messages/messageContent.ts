@@ -343,11 +343,14 @@ export function textMessage(
 // is delegated (messageMenu.ts) the same way the failed note's retry is. The
 // percentage repaints in place through the inner text span (messageList
 // patches `.cyc-send-progress-text`), so the X survives every chunk tick.
+// While the send's files are still being copied into the vault and hashed
+// (`prep`, CycMessage.sendPrep) nothing has moved, and the line says
+// "preparing" instead of a "sending 0%" that reads as stuck.
 export const CANCEL_SEND_CLASS = 'cyc-send-cancel';
-export function sendProgressText(pct: number): string {
-  return `sending ${Math.round(pct * 100)}%`;
+export function sendProgressText(pct: number, prep = false): string {
+  return prep ? 'preparing' : `sending ${Math.round(pct * 100)}%`;
 }
-export function sendProgressNode(pct: number): HTMLButtonElement {
+export function sendProgressNode(pct: number, prep = false): HTMLButtonElement {
   const prog = h(
     'button',
     `cyc-send-progress ${CANCEL_SEND_CLASS}` +
@@ -356,7 +359,7 @@ export function sendProgressNode(pct: number): HTMLButtonElement {
     {type: 'button', title: 'Cancel upload'}
   );
   const label = h('span', 'cyc-send-progress-text');
-  label.textContent = sendProgressText(pct);
+  label.textContent = sendProgressText(pct, prep);
   prog.append(label, makeIcon('close'));
   return prog;
 }
@@ -369,6 +372,42 @@ export function sendFailedCopy(m: CycMessage): string {
   return m.failReason
     ? `not delivered: ${m.failReason}. Tap to try again`
     : 'not delivered. Tap to try again';
+}
+// The failed line of an attachment send: the reason, and an X that removes
+// the message (its intent and transfer rows go with it, so a reload does not
+// bring it back). A file refused for good (`sendGone`: over the size cap, the
+// engine's 400/422, bytes gone from this device) shows its reason alone, since
+// a retry would only be refused again; any other failure keeps the retry tap.
+// The X is delegated (messageMenu.ts) like the retry and the cancel.
+export const REMOVE_SEND_CLASS = 'cyc-send-remove';
+export function attachFailedCopy(m: CycMessage): string {
+  if (!m.sendGone) return sendFailedCopy(m);
+  const why = m.failReason || 'not sent';
+  return why.charAt(0).toUpperCase() + why.slice(1);
+}
+export function attachFailedNote(m: CycMessage): HTMLDivElement {
+  const line = h(
+    'div',
+    'cyc-attach-send-failed flex items-center gap-1.5 mt-1.5 text-[0.8125rem] text-[color:var(--cyc-danger)]'
+  );
+  const copy = m.sendGone
+    ? h('span', 'flex items-center gap-1.5 min-w-0')
+    : h(
+        'button',
+        SEND_FAILED_CLASS +
+          ' flex items-center gap-1.5 min-w-0 border-0 bg-none p-0 text-start text-inherit cursor-pointer',
+        {type: 'button', title: 'Try again'}
+      );
+  copy.append(makeIcon('deliveryFailed'), attachFailedCopy(m));
+  const remove = h(
+    'button',
+    REMOVE_SEND_CLASS +
+      ' shrink-0 flex items-center border-0 bg-none p-0 text-inherit cursor-pointer opacity-80',
+    {type: 'button', title: 'Remove', 'aria-label': 'Remove'}
+  );
+  remove.append(makeIcon('close'));
+  line.append(copy, remove);
+  return line;
 }
 function sendFailedNote(m: CycMessage): HTMLButtonElement {
   const note = h(

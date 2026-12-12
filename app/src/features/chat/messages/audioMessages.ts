@@ -97,7 +97,7 @@ export function audioMessage(
     // chunks land (Lane A). Cleared to a plain pending tick once it finishes.
     // The line doubles as the cancel (an X beside the percentage); the tap is
     // delegated in messageMenu.ts and routes the recording back to the box.
-    docWrapper.append(sendProgressNode(m.sendPct));
+    docWrapper.append(sendProgressNode(m.sendPct, !!m.sendPrep));
   }
 
   message.append(docWrapper, flowStamp(m));

@@ -393,3 +393,75 @@ describe('the DOM epoch (render-heat scan guard input)', () => {
     clearMessages(inner);
   });
 });
+
+// 2026-12-12, the owner's phone: a 1.38 GB video read "sending 0%" for over a
+// minute while it was only being copied and hashed on the device, then the
+// engine refused it (over the cap) and the bubble lost its cancel X and showed
+// no reason at all, just a red tick: "why is a rejected upload looking like a
+// stuck one". These pin the fixed shape of a document send's bubble.
+describe("a big file send's bubble", () => {
+  const videoMsg = (over?: Partial<CycMessage>): CycMessage =>
+    msg({
+      id: 50,
+      role: 'user',
+      text: '',
+      status: 'sending',
+      sendPct: 0,
+      sendPrep: true,
+      upload: {uploadId: 'tk-v', name: 'video.mp4', mime: 'video/mp4', size: 1479528411, path: '',
+        image: false},
+      ...over
+    } as Omit<Partial<CycMessage>, 'id'> & {id: number});
+
+  test('while its file is prepared it says "preparing" with the cancel X, then the percentage in place', () => {
+    const inner = mount();
+    const m = videoMsg();
+    const s = session([...history(), m]);
+    paint(inner, s);
+    const row = rowOf(inner, 50);
+    const btn = row.querySelector<HTMLElement>('.cyc-send-progress.cyc-send-cancel')!;
+    expect(btn.querySelector('.cyc-send-progress-text')!.textContent).toBe('preparing');
+    expect(btn.querySelector('svg')).not.toBeNull();
+    expect(row.textContent).not.toContain('sending 0%');
+
+    delete m.sendPrep;
+    m.sendPct = 0.05;
+    paint(inner, s);
+    expect(rowOf(inner, 50)).toBe(row);
+    expect(btn.querySelector('.cyc-send-progress-text')!.textContent).toBe('sending 5%');
+    clearMessages(inner);
+  });
+
+  test('refused for good: the failed line names the reason and carries the remove X, no retry, no progress', () => {
+    const inner = mount();
+    const m = videoMsg({status: 'failed', sendPct: undefined, sendPrep: undefined, sendGone: true,
+      failReason: 'File too large: 1.38 GB, limit 1 GB'});
+    const s = session([...history(), m]);
+    paint(inner, s);
+    const row = rowOf(inner, 50);
+    expect(row.classList.contains('cyc-msg-failed')).toBe(true);
+    const line = row.querySelector<HTMLElement>('.cyc-attach-send-failed')!;
+    expect(line).not.toBeNull();
+    expect(line.textContent).toBe('File too large: 1.38 GB, limit 1 GB');
+    expect(line.querySelector('.cyc-send-failed'), 'a refused file offers no retry').toBeNull();
+    const x = line.querySelector<HTMLButtonElement>('.cyc-send-remove')!;
+    expect(x.tagName).toBe('BUTTON');
+    expect(x.title).toBe('Remove');
+    expect(row.querySelector('.cyc-send-progress')).toBeNull();
+    clearMessages(inner);
+  });
+
+  test('a failure retry can help keeps the retry tap beside the remove X', () => {
+    const inner = mount();
+    const m = videoMsg({status: 'failed', sendPct: undefined, sendPrep: undefined,
+      failReason: 'the engine has no such session'});
+    const s = session([...history(), m]);
+    paint(inner, s);
+    const line = rowOf(inner, 50).querySelector<HTMLElement>('.cyc-attach-send-failed')!;
+    expect(line.querySelector('.cyc-send-failed')!.textContent).toBe(
+      'not delivered: the engine has no such session. Tap to try again'
+    );
+    expect(line.querySelector('.cyc-send-remove')).not.toBeNull();
+    clearMessages(inner);
+  });
+});

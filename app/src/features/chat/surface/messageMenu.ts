@@ -5,6 +5,7 @@ import {installTouchSelect} from '@/features/chat/touchSelection';
 import {
   attachMessageHighlight,
   CANCEL_SEND_CLASS,
+  REMOVE_SEND_CLASS,
   SEND_FAILED_CLASS
 } from '@/features/chat/messages/messageContent';
 import {copyText} from '@/features/media/downloads';
@@ -145,7 +146,7 @@ export function installMessageMenu(deps: MessageMenuDeps) {
           {icon: 'pin' as const, text: deps.isPinned(s, m) ? 'Unpin' : 'Pin',
             onClick: () => deps.setPinned(s, m, !deps.isPinned(s, m))}
         ] : []),
-        ...(m.role === 'user' && m.status === 'failed'
+        ...(m.role === 'user' && m.status === 'failed' && !m.sendGone
           ? [{icon: 'refresh' as const, text: 'Try again', onClick: () => deps.retrySend(s.id, m.id)}]
           : []),
         {
@@ -271,6 +272,24 @@ export function installMessageMenu(deps: MessageMenuDeps) {
   };
   messageListInner.addEventListener('click', onCancelTap);
   onTeardown(() => messageListInner.removeEventListener('click', onCancelTap));
+
+  // The X on a failed attachment's line removes the message: the same Delete
+  // the menu offers, reachable on a phone where a long press on the file card
+  // opens the file instead of the menu.
+  const onRemoveTap = (e: Event) => {
+    const x = (e.target as HTMLElement).closest?.(`.${REMOVE_SEND_CLASS}`);
+    if (!x) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const messageNode = x.closest('.cyc-message') as HTMLElement | null;
+    const s = active();
+    if (!messageNode?.dataset.mid || !s) return;
+    const m = messageOfNode(s, messageNode);
+    if (!m || m.status !== 'failed') return;
+    deps.removeMessage(s, m);
+  };
+  messageListInner.addEventListener('click', onRemoveTap);
+  onTeardown(() => messageListInner.removeEventListener('click', onRemoveTap));
 
   messageListInner.addEventListener('click', (e) => {
     const panel = (e.target as HTMLElement).closest?.('.cyc-reply.cyc-callout-surface');

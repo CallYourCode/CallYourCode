@@ -506,6 +506,9 @@ function buildApp() {
       });
     },
     removeMessage: (s, m) => {
+      // A failed send of this device goes for good (intent and transfer rows
+      // too); any other row is only taken off this screen, as before.
+      if (engine.removeFailedSend(s.id, m.id)) return;
       s.messages.splice(s.messages.indexOf(m), 1);
       render();
     },

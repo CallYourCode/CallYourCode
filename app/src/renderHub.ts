@@ -667,9 +667,22 @@ export function createRenderHub(deps: RenderHubDeps) {
             typeof tail.sendPct === 'number' ? 1 : 0
           }`
         : '';
+    // An upload's progress line: the whole percent and the preparing phase of
+    // every bubble still sending. The row signature and the scan key carry only
+    // the line's PRESENCE (a chunk never rebuilds a row or re-keys the scans),
+    // so the transcript itself must still be drawn when the number moves:
+    // renderMessages patches the label in place. Without this the gate held the
+    // label at its first value ("sending 0%", "sending 1%") for the whole
+    // upload, and a moving 2 GB file read as a stuck one (2026-12-12).
+    let sendBody = '';
+    for (const m of msgs) {
+      const p = m as CycMessage & {sendPct?: number};
+      if (p.status !== 'sending' || typeof p.sendPct !== 'number') continue;
+      sendBody += `${m.id}:${p.sendPrep ? 'p' : Math.round(p.sendPct * 100)};`;
+    }
     // Pin settings patch stamps on reused rows inside the existing scroll
     // bracket. They do not change the node set or require the media scans.
-    const paintKey = [scanKey, tailBody, JSON.stringify(es.settings?.pins?.map((p) => p.id) ?? [])].join('\x1f');
+    const paintKey = [scanKey, tailBody, sendBody, JSON.stringify(es.settings?.pins?.map((p) => p.id) ?? [])].join('\x1f');
     const paintChanged = paintKey !== lastPaintKey;
     lastPaintKey = paintKey;
 

@@ -24,6 +24,7 @@ import {
   attachMessageHighlight,
   unreadBannerEl,
   queuedBannerEl,
+  attachFailedNote,
   sendProgressNode,
   sendProgressText,
   setMessagePin
@@ -63,6 +64,7 @@ function itemSig(
     m!.role,
     m!.status ?? '',
     m!.failReason ?? '',
+    m!.sendGone ? 'G' : '',
     m!.kind ?? '',
     m!.queued ? 1 : 0,
     m!.draftCommitted ?? '',
@@ -85,19 +87,33 @@ function itemSig(
   ].join('|');
 }
 
-// An attachment bubble's send state (Lane A): "sending NN%" while its files
-// move over the transfer queue, and the failed mark once any of them is
-// refused. Voice notes paint their own (audioMessages).
+// An attachment bubble's send state (Lane A): "preparing" while its files are
+// copied and hashed on this device, "sending NN%" while they move over the
+// transfer queue, and once the send failed, the failed line with the reason
+// and the X that removes it. Before the line, a failed attachment showed only
+// a red tick: a refused file read as a stuck one. Voice notes paint their own
+// (audioMessages).
 function paintAttachmentSend(node: HTMLElement, m: CycMessage, hasFiles: boolean): void {
   if (!hasFiles || m.role !== 'user' || m.kind === 'voice') return;
   if (m.status === 'failed') {
     node.classList.add('cyc-msg-failed');
+    // Under the card(s), on its own line, inside the bubble body. A text
+    // bubble's own failed note is painted by textMessage; an attachment's here.
+    const body = node.querySelector('.cyc-message-text');
+    if (!body || body.querySelector('.cyc-send-failed, .cyc-attach-send-failed')) return;
+    const stamp = body.querySelector(':scope > .cyc-stamp');
+    const note = attachFailedNote(m);
+    if (stamp) stamp.before(note);
+    else body.append(note);
     return;
   }
   if (m.status !== 'sending' || typeof m.sendPct !== 'number') return;
   const stamp = node.querySelector('.cyc-stamp');
   if (!stamp) return;
-  stamp.before(sendProgressNode(m.sendPct));
+  const prog = sendProgressNode(m.sendPct, !!m.sendPrep);
+  // Beside the size on a document card's foot row: keep the two apart.
+  prog.classList.add('ms-2');
+  stamp.before(prog);
 }
 
 // A row rebuilt for the same message adopts the dropped row's <img> elements
@@ -2365,7 +2381,7 @@ function paintMessages(
     // carrying the cancel X beside the text, and the X must survive the tick.
     const prog = f!.node.querySelector('.cyc-send-progress-text');
     if (!prog) continue;
-    const text = sendProgressText(m.sendPct);
+    const text = sendProgressText(m.sendPct, !!m.sendPrep);
     if (prog.textContent !== text) prog.textContent = text;
   }
 
