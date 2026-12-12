@@ -43,6 +43,8 @@ export type DeliverDeps = {
   /** the upload binder (uploads.ts instance) */
   bindOwnedUploads(claimed: UploadRec[], cid?: string): Promise<{ ups: UploadRec[]; missing: string[] }>;
   adoptStagedUploads(sessionId: string, ups: UploadRec[]): Promise<void>;
+  /** hold the message's uploadIds in hand from binding to adoption (uploads.ts) */
+  claimUploads?(ids: Iterable<string>): Promise<() => void>;
 };
 
 let deps: DeliverDeps | null = null;
@@ -216,7 +218,24 @@ function cidsInFlight(s: CidSession): Set<string> {
   return s.inflightCids;
 }
 
+/* THE MESSAGE'S FILES ARE IN HAND from before their paths are bound until the
+ * message is done (adopted out of staging, or refused). Without the claim a
+ * staged file that nothing else holds (a direct /upload past its own trim) could
+ * be trimmed between binding and adoption: bound, then gone, then delivered as
+ * a path that opens nothing. The claim takes the staging lock, so it lands
+ * either before a trim decides or after its unlinks (uploads.ts). */
 export async function handleUtterance(ws: Sock, m: any, takenAt: number) {
+  const ids = attachmentsOf({ uploads: m?.uploads, upload: m?.upload } as ChatMsg)
+    .map((u) => u.uploadId).filter((id): id is string => typeof id === "string" && !!id);
+  const release = ids.length && D().claimUploads ? await D().claimUploads!(ids) : () => {};
+  try {
+    return await handleClaimedUtterance(ws, m, takenAt);
+  } finally {
+    release();
+  }
+}
+
+async function handleClaimedUtterance(ws: Sock, m: any, takenAt: number) {
   /* The recording's correlation id, minted in the browser when the mic opened
    * and carried on the frame. Falls back to one of ours so that a message from
    * an older bundle still has SOMETHING to grep on. */

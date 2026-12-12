@@ -601,16 +601,39 @@ test("a pending message's attachments past 2 GiB all survive the trims; restart 
   await again.trimUploads("startup");
   for (const f of files) expect(await Bun.file(f.path).exists()).toBe(true);
 
-  // the message never came: the transfers expire, and then the files are debris
+  // the message never came: the transfers expire (7 days after their finish),
+  // and then the files are debris
   for (const f of files) {
     const mp = join(transfersDir(), f.id, "meta.json");
     const meta = await Bun.file(mp).json();
     meta.createdAt = Date.now() - TRANSFER_TTL_MS - 60_000;
     await writePrivate(mp, JSON.stringify(meta));
+    const fp = join(transfersDir(), f.id, "finished.json");
+    const fin = await Bun.file(fp).json();
+    fin.at = Date.now() - TRANSFER_TTL_MS - 60_000;
+    await writePrivate(fp, JSON.stringify(fin));
   }
   expect(await sweepTransfers(Date.now())).toBeGreaterThanOrEqual(3);
   await again.trimUploads("transfer-expired");
   for (const f of files) expect(await Bun.file(f.path).exists(), "an expired upload outlived its transfer").toBe(false);
+});
+
+test("a transfer begun over a week ago and finished just now keeps its hold through the sweep", async () => {
+  /* The sweep measured age from the BEGIN: an upload resumed over a week and
+   * finished a minute ago lost its staged.json at the next sweep, and the trim
+   * that follows a sweep then took the file before its message was sent. */
+  const MiB = 1024 * 1024;
+  const f = await finishUpload(SID + "-late", "c-late", 3001, "late.mov");
+  await growSparse(f.path, 300 * MiB);
+  const mp = join(transfersDir(), f.id, "meta.json");
+  const meta = await Bun.file(mp).json();
+  meta.createdAt = Date.now() - TRANSFER_TTL_MS - 60_000;
+  await writePrivate(mp, JSON.stringify(meta));
+  await sweepTransfers(Date.now());
+  expect(await Bun.file(join(transfersDir(), f.id, "staged.json")).exists()).toBe(true);
+  await http.ctx.uploads!.trimUploads("transfer-expired");
+  expect(await Bun.file(f.path).exists(), "a just-finished upload was trimmed after the sweep").toBe(true);
+  await http.fetch(`/transfer/${f.id}`, { method: "DELETE" });
 });
 
 test("two chats finishing big uploads at once cannot trim each other's files", async () => {

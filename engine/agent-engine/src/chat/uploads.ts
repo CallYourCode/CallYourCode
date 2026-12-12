@@ -40,8 +40,28 @@ export const UPLOAD_MAX = 2 * 1024 * 1024 * 1024;
  *     expires with the transfer dir itself (TRANSFER_TTL_MS, routes/transfer.ts),
  *     which is when an unsent upload becomes debris;
  *   - IN HAND: /upload is writing it now, or has handed it back to a transfer
- *     finish that has not recorded it in staged.json yet (`holding`, in memory:
- *     neither outlives the process that is doing it).
+ *     finish that has not recorded it in staged.json yet (`holding`), or a
+ *     message naming it is between binding its path and adopting the file
+ *     (`claimUploads`). In memory: none outlives the process doing it.
+ *
+ * THE HANDOFF ORDER, and why no trim can see a file in none of the three. An id
+ * enters `holding` before its file exists (media.ts adds it before the write
+ * opens the file), and leaves it only after the next record has it: a transfer
+ * finish writes staged.json (awaited) and only then releases the hold. A trim
+ * therefore reads the sets in the opposite order: it lists the files, THEN
+ * snapshots `holding`, THEN reads pendingIds(). A listed file's id was in
+ * `holding` before the listing; if it is still there at the snapshot it is
+ * held, and if it left before the snapshot, its staged.json was on disk before
+ * pendingIds() began to read. Reading pending first and holding later (what
+ * this did until 2026-12-13) let a finish land between the two reads: the id
+ * was in neither, and a finished 300 MiB upload was unlinked before its
+ * message was sent (2 of 6 large uploads on the rig).
+ *
+ * ONE TRIM AT A TIME, under the staging lock, decisions and unlinks together;
+ * a claim takes the same lock. So a claim lands either before a trim decides
+ * (the trim sees it) or after the trim's unlinks are done (the binder sees the
+ * real directory: a file the trim took is reported missing and the message is
+ * refused, never delivered with a path that vanishes after binding).
  * A message's attachments are sent only once every one of them has finished, so
  * before this a later sibling's trim deleted an earlier one whenever the
  * message's files added up past the byte cap (900 MiB x 3, 2026-11-07). */
@@ -87,6 +107,10 @@ export type Uploads = {
   ownedUploadPath(uploadId: string): Promise<string | null>;
   bindOwnedUploads(claimed: UploadRec[], cid?: string): Promise<{ ups: UploadRec[]; missing: string[] }>;
   adoptStagedUploads(sessionId: string, ups: UploadRec[]): Promise<void>;
+  /** Hold these uploadIds in hand while a message binds and adopts them; the
+   *  returned function lets go (idempotent). Takes the staging lock, so it never
+   *  lands in the middle of a trim. */
+  claimUploads(ids: Iterable<string>): Promise<() => void>;
   trimUploads(why: string): Promise<void>;
 };
 
@@ -105,6 +129,35 @@ export async function makeUploads(deps: UploadsDeps): Promise<Uploads> {
   }
 
   const holding = new Set<string>();
+  /* Messages between bind and adopt, counted: two sends of the same id each
+   * hold it until they are done. */
+  const claims = new Map<string, number>();
+
+  /* The staging lock: trims and claims run one at a time, in arrival order. */
+  let tail: Promise<unknown> = Promise.resolve();
+  function locked<T>(f: () => Promise<T> | T): Promise<T> {
+    const run = tail.then(f, f);
+    tail = run.catch(() => {});
+    return run;
+  }
+
+  async function claimUploads(ids: Iterable<string>): Promise<() => void> {
+    const mine = [...new Set(ids)].filter((id) => UPLOAD_ID_RE.test(id));
+    if (!mine.length) return () => {};
+    await locked(() => {
+      for (const id of mine) claims.set(id, (claims.get(id) ?? 0) + 1);
+    });
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      for (const id of mine) {
+        const n = (claims.get(id) ?? 1) - 1;
+        if (n > 0) claims.set(id, n);
+        else claims.delete(id);
+      }
+    };
+  }
 
   async function ownedUploadPath(uploadId: string): Promise<string | null> {
     if (!UPLOAD_ID_RE.test(uploadId)) return null;
@@ -176,12 +229,40 @@ export async function makeUploads(deps: UploadsDeps): Promise<Uploads> {
    * and the agent can be asked to read it days later, and a pending one is on
    * its way to being that. A held file still counts toward the totals, so an
    * enormous conversation ends up over the cap rather than losing anything.
-   * Best effort throughout. */
-  async function trimUploads(why: string) {
+   * Best effort throughout.
+   *
+   * Under the staging lock, and a request made while one is already waiting
+   * for the lock joins it (the waiting one has not listed the directory yet,
+   * so it sees everything the joiner would). See THE HANDOFF ORDER above for
+   * the order of the reads. */
+  let waiting: Promise<void> | null = null;
+  function trimUploads(why: string): Promise<void> {
+    if (waiting) return waiting;
+    const run = locked(async () => {
+      waiting = null;
+      await trimOnce(why);
+    });
+    waiting = run;
+    return run;
+  }
+
+  async function trimOnce(why: string) {
     let names: string[];
     try {
       names = await readdir(dir);
     } catch {
+      return;
+    }
+    // AFTER the listing, BEFORE pendingIds(): every listed file's id was in hand
+    // before the listing, so it is either still in hand here or already in a
+    // staged.json that the read below sees.
+    const inHand = new Set(holding);
+    let pending: Set<string>;
+    try {
+      pending = await deps.pendingIds();
+    } catch (e) {
+      deps.log("upload.trim-skipped", { why: "the pending-upload records could not be read, so no " +
+        "staged file can be told from debris; nothing is removed this time", err: String(e) });
       return;
     }
     const files: { name: string; id: string; size: number; mtime: number }[] = [];
@@ -194,16 +275,13 @@ export async function makeUploads(deps: UploadsDeps): Promise<Uploads> {
     }
     files.sort((a, b) => b.mtime - a.mtime); // newest first
 
-    let pending: Set<string>;
-    try {
-      pending = await deps.pendingIds();
-    } catch (e) {
-      deps.log("upload.trim-skipped", { why: "the pending-upload records could not be read, so no " +
-        "staged file can be told from debris; nothing is removed this time", err: String(e) });
-      return;
-    }
+    // A message references an upload only after adopting it, and adopting runs
+    // under a claim, which cannot change while this trim holds the lock. The
+    // live `holding` is read at each decision too: a hold taken since the
+    // snapshot only adds protection.
     const referenced = deps.referencedIds();
-    const held = (id: string) => referenced.has(id) || pending.has(id) || holding.has(id);
+    const held = (id: string) => inHand.has(id) || pending.has(id) || holding.has(id) ||
+      claims.has(id) || referenced.has(id);
     let n = 0, bytes = 0, dropped = 0, freed = 0;
     for (const f of files) {
       n++;
@@ -221,7 +299,8 @@ export async function makeUploads(deps: UploadsDeps): Promise<Uploads> {
     }
   }
 
-  return { dir, minted, holding, ownedUploadPath, bindOwnedUploads, adoptStagedUploads, trimUploads };
+  return { dir, minted, holding, ownedUploadPath, bindOwnedUploads, adoptStagedUploads, claimUploads,
+    trimUploads };
 }
 
 /** The one attachment reader the trim's reference set uses, exported so the

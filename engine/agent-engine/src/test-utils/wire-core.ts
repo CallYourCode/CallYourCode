@@ -1017,6 +1017,7 @@ export async function wireCore(initial: WireCoreOpts = {}): Promise<WireCore> {
         writeHookState: () => writeHookState(),
         bindOwnedUploads: (claimed, c) => uploads!.bindOwnedUploads(claimed, c),
         adoptStagedUploads: (id, ups) => uploads!.adoptStagedUploads(id, ups),
+        claimUploads: (ids) => uploads!.claimUploads(ids),
       });
     }
 

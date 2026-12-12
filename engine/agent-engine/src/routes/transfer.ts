@@ -539,9 +539,11 @@ export async function transferRoutes(ctx: RoutesCtx, req: Request, url: URL, pat
   return null;
 }
 
-/** Remove chunk dirs whose meta.createdAt (or dir mtime, if meta is gone) is
- *  older than TRANSFER_TTL_MS. Runs at boot and daily. Returns how many were
- *  removed, for the boot log and the sweeper test. */
+/** Remove transfer dirs whose last activity (the later of meta.createdAt and
+ *  the finish recorded in finished.json; the dir mtime if meta is gone) is
+ *  older than TRANSFER_TTL_MS, never one whose finish is running. Runs at boot
+ *  and daily. Returns how many were removed, for the boot log and the sweeper
+ *  test. */
 export async function sweepTransfers(now = Date.now()): Promise<number> {
   let ids: string[];
   try {
@@ -555,7 +557,11 @@ export async function sweepTransfers(now = Date.now()): Promise<number> {
     let at: number;
     const meta = await readMeta(id);
     if (meta) {
-      at = meta.createdAt;
+      /* The clock starts at the LATER of the begin and the finish. Its
+       * staged.json is the only thing holding a finished upload until its
+       * message is sent, so a transfer begun a week ago and finished a minute
+       * ago must not lose that hold now: its message is about to go. */
+      at = Math.max(meta.createdAt, (await readFinished(id))?.at ?? 0);
     } else {
       try {
         at = (await stat(dir)).mtimeMs;
@@ -563,7 +569,9 @@ export async function sweepTransfers(now = Date.now()): Promise<number> {
         continue;
       }
     }
-    if (now - at > TRANSFER_TTL_MS) {
+    // A finish in flight is about to write the hold: never remove under it (the
+    // check and the removal have no await between them).
+    if (now - at > TRANSFER_TTL_MS && !finishing.has(id)) {
       await rm(dir, { recursive: true, force: true });
       removed++;
     }

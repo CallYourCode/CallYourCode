@@ -172,3 +172,30 @@ test("an uploadId shaped like a path escape is dropped before anything looks for
   expect(c.submitted[0].text).not.toContain("etc/passwd");
   expect(c.logs.some((l) => l.event === "utterance.attach-dropped")).toBe(true);
 });
+
+test("a staged file nothing else holds is in hand from bind to adoption: a trim between them cannot take it", async () => {
+  /* The staging trim race, at the delivery seam (2026-12-13). A direct /upload
+   * past its own trim is held by nothing until a message adopts it; a trim that
+   * ran between the binder finding its path and the adoption moving it took
+   * the file, and the message went out naming a path that opens nothing. The
+   * message's ids are claimed before binding now, under the staging lock. */
+  const c = await rig();
+  const cl = c.client();
+  const big = await stage("big.mov", "x");
+  await until(() => !c.uploads!.holding.has(big.uploadId), { what: "the direct upload to leave the hand" });
+  const { truncate } = await import("node:fs/promises");
+  await truncate(big.path, 300 * 1024 * 1024); // over the 256 MiB debris budget on its own
+  const uploads = c.uploads!;
+  const adopt = uploads.adoptStagedUploads;
+  (uploads as { adoptStagedUploads: typeof adopt }).adoptStagedUploads = async (sid, ups) => {
+    await uploads.trimUploads("upload"); // another upload's trim lands between bind and adoption
+    return adopt(sid, ups);
+  };
+  await onUtterance(cl.sock, { id: wireId(PANE), text: "the big one", upload: big });
+  const bubble = bubbleFor(cl, "the big one");
+  expect(bubble, "the message never came back to the page").toBeDefined();
+  const path = String(bubble!.upload?.path ?? "");
+  expect(path.includes("/agents/"), `not adopted: ${path}`).toBe(true);
+  expect(await Bun.file(path).exists(), "the trim took the file between bind and adoption").toBe(true);
+  expect(c.submitted[0]?.text).toContain(path);
+});

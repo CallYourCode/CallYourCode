@@ -1048,6 +1048,7 @@ initDeliver({
   writeHookState: () => writeHookState(),
   bindOwnedUploads: (claimed, cid) => uploads.bindOwnedUploads(claimed, cid),
   adoptStagedUploads: (id, ups) => uploads.adoptStagedUploads(id, ups),
+  claimUploads: (ids) => uploads.claimUploads(ids),
 });
 
 // MCP show: show-handler.ts.
