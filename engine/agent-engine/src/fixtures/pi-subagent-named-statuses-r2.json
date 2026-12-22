@@ -1,0 +1,255 @@
+[
+  {
+    "runId": "08dab72a-6a4d-4215-b1d1-9125608e5410",
+    "mode": "single",
+    "state": "complete",
+    "name": "Workout Timer: review",
+    "parentWorkflowRunId": "bd578490-4eb3-4b3a-be57-89cc892a96b6",
+    "workflowKey": "review",
+    "startedAt": 1797976292166,
+    "endedAt": 1797976292289,
+    "lastUpdate": 1797976292289,
+    "totalTokens": {
+      "input": 10,
+      "output": 5,
+      "total": 15,
+      "window": 10,
+      "windowPeak": 10
+    },
+    "pid": 62,
+    "sessionId": "/home/me/.pi/agent/sessions/--home-me-workout-timer--/2026-12-23T03-20-00-000Z_01a2synthetic-r2.jsonl",
+    "steps": [
+      {
+        "agent": "delegate",
+        "sessionName": "Workout Timer: review",
+        "model": "fake/fake-1",
+        "status": "complete"
+      }
+    ]
+  },
+  {
+    "runId": "11862dec-f50d-41e8-aaf7-52cd90ef6b1c",
+    "mode": "single",
+    "state": "complete",
+    "name": "Workout Timer: build with fixes",
+    "parentWorkflowRunId": "bd578490-4eb3-4b3a-be57-89cc892a96b6",
+    "workflowKey": "build",
+    "startedAt": 1797976291159,
+    "endedAt": 1797976291297,
+    "lastUpdate": 1797976291297,
+    "totalTokens": {
+      "input": 10,
+      "output": 5,
+      "total": 15,
+      "window": 10,
+      "windowPeak": 10
+    },
+    "pid": 36,
+    "sessionId": "/home/me/.pi/agent/sessions/--home-me-workout-timer--/2026-12-23T03-20-00-000Z_01a2synthetic-r2.jsonl",
+    "steps": [
+      {
+        "agent": "delegate",
+        "sessionName": "Workout Timer: build with fixes",
+        "model": "fake/fake-1",
+        "status": "complete"
+      }
+    ]
+  },
+  {
+    "runId": "76fd8fc1-dc1c-47d5-a5e5-68705b409d8c",
+    "mode": "single",
+    "state": "complete",
+    "name": "Workout Timer: build follow-up",
+    "parentWorkflowRunId": "bd578490-4eb3-4b3a-be57-89cc892a96b6",
+    "workflowKey": "build-followup",
+    "revivedFrom": "11862dec-f50d-41e8-aaf7-52cd90ef6b1c",
+    "startedAt": 1797976293255,
+    "endedAt": 1797976293382,
+    "lastUpdate": 1797976293382,
+    "totalTokens": {
+      "input": 10,
+      "output": 5,
+      "total": 15,
+      "window": 10,
+      "windowPeak": 10
+    },
+    "pid": 75,
+    "sessionId": "/home/me/.pi/agent/sessions/--home-me-workout-timer--/2026-12-23T03-20-00-000Z_01a2synthetic-r2.jsonl",
+    "steps": [
+      {
+        "agent": "delegate",
+        "sessionName": "Workout Timer: build follow-up",
+        "model": "fake/fake-1",
+        "status": "complete"
+      }
+    ]
+  },
+  {
+    "runId": "a9ec120d-c8fa-47fa-8a16-5c75260bb42a",
+    "mode": "single",
+    "state": "complete",
+    "name": "Workout Timer: Own child name",
+    "parentWorkflowRunId": "bd578490-4eb3-4b3a-be57-89cc892a96b6",
+    "workflowKey": "test",
+    "startedAt": 1797976291184,
+    "endedAt": 1797976291312,
+    "lastUpdate": 1797976291312,
+    "totalTokens": {
+      "input": 10,
+      "output": 5,
+      "total": 15,
+      "window": 10,
+      "windowPeak": 10
+    },
+    "pid": 42,
+    "sessionId": "/home/me/.pi/agent/sessions/--home-me-workout-timer--/2026-12-23T03-20-00-000Z_01a2synthetic-r2.jsonl",
+    "steps": [
+      {
+        "agent": "delegate",
+        "sessionName": "Workout Timer: Own child name",
+        "model": "fake/fake-1",
+        "status": "complete"
+      }
+    ]
+  },
+  {
+    "runId": "bd578490-4eb3-4b3a-be57-89cc892a96b6",
+    "mode": "workflow",
+    "state": "complete",
+    "name": "Workout Timer",
+    "startedAt": 1797976290494,
+    "endedAt": 1797976293696,
+    "lastUpdate": 1797976293698,
+    "totalTokens": {
+      "input": 40,
+      "output": 20,
+      "total": 60
+    },
+    "pid": 20,
+    "sessionId": "/home/me/.pi/agent/sessions/--home-me-workout-timer--/2026-12-23T03-20-00-000Z_01a2synthetic-r2.jsonl",
+    "steps": [
+      {
+        "agent": "delegate",
+        "sessionName": "Workout Timer: build with fixes",
+        "label": "build with fixes",
+        "workflowKey": "build",
+        "runId": "11862dec-f50d-41e8-aaf7-52cd90ef6b1c",
+        "status": "completed"
+      },
+      {
+        "agent": "delegate",
+        "sessionName": "Workout Timer: Own child name",
+        "label": "label for the wrapper",
+        "workflowKey": "test",
+        "runId": "a9ec120d-c8fa-47fa-8a16-5c75260bb42a",
+        "status": "completed"
+      },
+      {
+        "agent": "delegate",
+        "sessionName": "Workout Timer: review",
+        "label": "Workout Timer: review",
+        "workflowKey": "review",
+        "runId": "08dab72a-6a4d-4215-b1d1-9125608e5410",
+        "status": "completed"
+      },
+      {
+        "agent": "delegate",
+        "sessionName": "Workout Timer: build follow-up",
+        "label": "build follow-up",
+        "workflowKey": "build-followup",
+        "runId": "76fd8fc1-dc1c-47d5-a5e5-68705b409d8c",
+        "status": "completed"
+      }
+    ]
+  },
+  {
+    "runId": "5c580f52-ed37-4944-92af-603633920a9c",
+    "mode": "workflow",
+    "state": "complete",
+    "name": "Workout Timer companion apps for phone and watch, offline-first rewrite 2027",
+    "startedAt": 1797976295488,
+    "endedAt": 1797976296571,
+    "lastUpdate": 1797976296573,
+    "totalTokens": {
+      "input": 20,
+      "output": 10,
+      "total": 30
+    },
+    "pid": 20,
+    "sessionId": "/home/me/.pi/agent/sessions/--home-me-workout-timer--/2026-12-23T03-20-00-000Z_01a2synthetic-r2.jsonl",
+    "steps": [
+      {
+        "agent": "delegate",
+        "sessionName": "Workout Timer companion apps for phon...: build the iOS client with offline sync",
+        "label": "build the iOS client with offline sync",
+        "workflowKey": "ios",
+        "runId": "9a806f0a-6ee4-44eb-9976-b0db7eb8d9a7",
+        "status": "completed"
+      },
+      {
+        "agent": "delegate",
+        "sessionName": "Workout Timer companion apps for ...: build the Android client with offline sync",
+        "label": "build the Android client with offline sync",
+        "workflowKey": "android",
+        "runId": "f4fec748-c8fb-4af6-b98e-f307fb0a9347",
+        "status": "completed"
+      }
+    ]
+  },
+  {
+    "runId": "9a806f0a-6ee4-44eb-9976-b0db7eb8d9a7",
+    "mode": "single",
+    "state": "complete",
+    "name": "Workout Timer companion apps for phon...: build the iOS client with offline sync",
+    "parentWorkflowRunId": "5c580f52-ed37-4944-92af-603633920a9c",
+    "workflowKey": "ios",
+    "startedAt": 1797976296168,
+    "endedAt": 1797976296304,
+    "lastUpdate": 1797976296304,
+    "totalTokens": {
+      "input": 10,
+      "output": 5,
+      "total": 15,
+      "window": 10,
+      "windowPeak": 10
+    },
+    "pid": 36,
+    "sessionId": "/home/me/.pi/agent/sessions/--home-me-workout-timer--/2026-12-23T03-20-00-000Z_01a2synthetic-r2.jsonl",
+    "steps": [
+      {
+        "agent": "delegate",
+        "sessionName": "Workout Timer companion apps for phon...: build the iOS client with offline sync",
+        "model": "fake/fake-1",
+        "status": "complete"
+      }
+    ]
+  },
+  {
+    "runId": "f4fec748-c8fb-4af6-b98e-f307fb0a9347",
+    "mode": "single",
+    "state": "complete",
+    "name": "Workout Timer companion apps for ...: build the Android client with offline sync",
+    "parentWorkflowRunId": "5c580f52-ed37-4944-92af-603633920a9c",
+    "workflowKey": "android",
+    "startedAt": 1797976296185,
+    "endedAt": 1797976296316,
+    "lastUpdate": 1797976296316,
+    "totalTokens": {
+      "input": 10,
+      "output": 5,
+      "total": 15,
+      "window": 10,
+      "windowPeak": 10
+    },
+    "pid": 42,
+    "sessionId": "/home/me/.pi/agent/sessions/--home-me-workout-timer--/2026-12-23T03-20-00-000Z_01a2synthetic-r2.jsonl",
+    "steps": [
+      {
+        "agent": "delegate",
+        "sessionName": "Workout Timer companion apps for ...: build the Android client with offline sync",
+        "model": "fake/fake-1",
+        "status": "complete"
+      }
+    ]
+  }
+]

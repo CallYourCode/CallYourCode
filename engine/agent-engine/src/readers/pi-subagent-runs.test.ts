@@ -296,7 +296,9 @@ test("a missing or malformed name falls back to agent + session name; a messy on
     expect(runFromStatus(status("m-bad", { name }) as never, SESSION, NOW)?.desc).toBe(fallback);
   }
   expect(runFromStatus(status("m-ctl", { name: "Workout\nTimer:\u001b[31m  build\u202e" }) as never, SESSION, NOW)?.desc)
-    .toBe("Workout Timer: [31m build");
+    .toBe("Workout Timer: build");
+  expect(runFromStatus(status("m-osc", { name: "\u001b]0;evil title\u0007Workout Timer" }) as never, SESSION, NOW)?.desc)
+    .toBe("Workout Timer");
   const long = runFromStatus(status("m-long", { name: "x".repeat(500) }) as never, SESSION, NOW)!.desc;
   expect(long.length).toBe(120);
   expect(long.endsWith("...")).toBe(true);
@@ -306,4 +308,44 @@ test("a named workflow wrapper alone is still never a row or a count", () => {
   const wrapper = namedStatuses.find((s) => s.mode === "workflow")!;
   expect(wrapper.name).toBe("Workout Timer");
   expect(runFromStatus({ ...wrapper, state: "running" } as never, NAMED_SESSION, wrapper.startedAt + 1, () => true)).toBeNull();
+});
+
+/* Round 2 producer output, again real status.json files from the isolated harness
+ * (2026-12-23): a named workflow whose children cover a label, a child's own
+ * `name` (with a different wrapper label), a label that already carries the
+ * workflow name, and a resumed child; plus a workflow whose long name would
+ * overflow the cap, with two children whose labels differ only past the prefix. */
+const r2Statuses = JSON.parse(readFileSync(
+  new URL("../fixtures/pi-subagent-named-statuses-r2.json", import.meta.url), "utf8",
+)) as Array<Record<string, unknown> & { runId: string; mode: string; sessionId: string; startedAt: number }>;
+
+test("round 2 names: child name vs label, resume, long workflow names stay distinct; counts hold", async () => {
+  const r = freshRoot();
+  try {
+    for (const s of r2Statuses) {
+      const d = join(r, "async-subagent-runs", s.runId);
+      mkdirSync(d, { recursive: true });
+      writeFileSync(join(d, "status.json"), JSON.stringify({ ...s, state: "running", pid: process.pid }));
+    }
+    const session = r2Statuses[0]!.sessionId;
+    const now = Math.max(...r2Statuses.map((s) => s.startedAt)) + 1_000;
+    const direct = await readPiSubagentRuns(session, r, now);
+    await refreshPiSubagentCache(r, now);
+    expect(piSubagentRunsCached(session, now)).toEqual(direct);
+    expect(await piSubagentRunsFresh(session, r, now)).toEqual(direct);
+    // 8 statuses, 2 are workflow wrappers: 6 rows, 6 running.
+    expect(direct.length).toBe(6);
+    expect(runningCount(direct)).toBe(6);
+    const descs = direct.map((row) => row.desc);
+    expect(descs).toContain("Workout Timer: Own child name");
+    expect(descs).toContain("Workout Timer: build follow-up");
+    const ios = descs.find((d) => d.endsWith(": build the iOS client with offline sync"))!;
+    const android = descs.find((d) => d.endsWith(": build the Android client with offline sync"))!;
+    expect(ios.startsWith("Workout Timer companion")).toBe(true);
+    expect(android.startsWith("Workout Timer companion")).toBe(true);
+    expect(ios.length).toBeLessThanOrEqual(80);
+    expect(android.length).toBeLessThanOrEqual(80);
+  } finally {
+    rmSync(r, { recursive: true, force: true });
+  }
 });

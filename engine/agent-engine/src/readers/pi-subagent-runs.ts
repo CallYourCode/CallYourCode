@@ -47,13 +47,16 @@ function pidAlive(pid: unknown): boolean {
 // workflow's name for a workflow child ("Workout Timer: build with fixes").
 // Shown verbatim. It is display data, so anything that is not a non-empty
 // string is ignored and the row falls back to agent + session name, as for runs
-// launched before names existed. Control characters and runs of whitespace are
-// flattened so one bad record cannot break the one-line row.
+// launched before names existed. Terminal escape sequences are dropped whole and
+// other control characters and runs of whitespace flattened, so one bad record
+// cannot break or recolour the one-line row.
 const NAME_CAP = 120;
+// eslint-disable-next-line no-control-regex
+const ESCAPES = /(?:\u001b\[|\u009b)[0-?]*[ -/]*[@-~]|(?:\u001b[\]PX^_]|[\u0090\u0098\u009d-\u009f])[\s\S]*?(?:\u0007|\u001b\\|\u009c|$)|\u001b[\s\S]?/g;
 function displayName(v: unknown): string | null {
   if (typeof v !== "string") return null;
   // eslint-disable-next-line no-control-regex
-  const flat = v.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]+/g, " ").replace(/\s+/g, " ").trim();
+  const flat = v.replace(ESCAPES, " ").replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]+/g, " ").replace(/\s+/g, " ").trim();
   if (!flat) return null;
   return flat.length > NAME_CAP ? `${flat.slice(0, NAME_CAP - 3)}...` : flat;
 }
