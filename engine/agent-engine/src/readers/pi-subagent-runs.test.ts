@@ -63,6 +63,52 @@ test("reads this session's runs off disk, oldest first, skipping broken files", 
   expect(runs.map((r) => [r.agentId, r.endedTs])).toEqual([["b0000001", NOW - 15_000], ["b0000002", null]]);
 });
 
+/* The 2026-12-22 incident shape: one pi subagent started at 16:37 was still
+ * running at 17:53 while more than 20 newer runs of the same session had
+ * started (and mostly finished) since. The bar said 5 agents running and the
+ * chats list chip said 5 while 6 were running. Timings here are scaled down
+ * but the order is the incident's: the oldest run is the long one. */
+test("the row cap trims finished history, never a run still going", async () => {
+  const r = freshRoot();
+  try {
+    seedIn(r, "g-long", { startedAt: NOW - 3_600_000 }); // oldest, still running
+    for (let i = 0; i < 25; i++) {
+      const startedAt = NOW - 3_000_000 + i * 100_000;
+      const live = i >= 21; // the four newest are running too
+      seedIn(r, `g-${String(i).padStart(2, "0")}`, live ? { startedAt }
+        : { startedAt, state: "complete", endedAt: startedAt + 50_000 });
+    }
+    const direct = await readPiSubagentRuns(SESSION, r, NOW);
+    await refreshPiSubagentCache(r, NOW);
+    const cached = piSubagentRunsCached(SESSION, NOW);      // the chats list count's read
+    const route = await piSubagentRunsFresh(SESSION, r, NOW); // the agents bar's read
+    for (const rows of [direct, cached, route]) {
+      expect(runningCount(rows)).toBe(5);
+      expect(rows.find((x) => x.agentId === "g-long")?.endedTs).toBeNull();
+      expect(rows.length).toBe(20); // still bounded: 5 running + the 15 newest finished
+      expect(rows.map((x) => x.ts)).toEqual([...rows.map((x) => x.ts)].sort((a, b) => a - b));
+      expect(rows.filter((x) => x.endedTs !== null).map((x) => x.agentId))
+        .toEqual(Array.from({ length: 15 }, (_, k) => `g-${String(k + 6).padStart(2, "0")}`));
+    }
+  } finally {
+    rmSync(r, { recursive: true, force: true });
+  }
+});
+
+test("more than 20 runs going at once are all shown and all counted", async () => {
+  const r = freshRoot();
+  try {
+    for (let i = 0; i < 23; i++) seedIn(r, `h-${String(i).padStart(2, "0")}`, { startedAt: NOW - 100_000 + i * 1_000 });
+    seedIn(r, "h-done", { startedAt: NOW - 200_000, state: "complete", endedAt: NOW - 150_000 });
+    await refreshPiSubagentCache(r, NOW);
+    const rows = piSubagentRunsCached(SESSION, NOW);
+    expect(runningCount(rows)).toBe(23);
+    expect(rows.some((x) => x.agentId === "h-done")).toBe(false);
+  } finally {
+    rmSync(r, { recursive: true, force: true });
+  }
+});
+
 // The shared cache the count poll and the agents-bar route serve from. Each
 // cache test gets its OWN root so leftover runs from other tests cannot leak
 // into the whole-dir scan.

@@ -18,6 +18,8 @@ import type { AgentRun } from "../sessions/session-events.ts";
 
 // Finished runs stay in the bar this long, like a recent claude subagent.
 const RECENT_MS = 24 * 60 * 60 * 1000;
+// How many rows a session returns, filled with finished runs only after every
+// running one (rowsForSession): it bounds the recent history, not the live set.
 const MAX_RUNS = 20;
 
 export function piSubagentsRoot(env: Record<string, string | undefined> = process.env): string {
@@ -75,15 +77,25 @@ export function runFromStatus(s: Status, sessionPath: string, now: number, alive
 }
 
 /** One session's rows from a set of parsed statuses, newest last, capped: the
- *  shared shape both the direct read and the cache read return. */
+ *  shared shape both the direct read and the cache read return.
+ *
+ *  The cap keeps EVERY running run and fills what is left of MAX_RUNS with the
+ *  newest finished ones. It used to keep the newest MAX_RUNS by start time, so
+ *  a long run in a busy session fell off once 20 newer runs had started behind
+ *  it, still running: on 2026-12-22 a pi subagent started at 16:37 was
+ *  missing at 17:53 from both the agents bar ("5 agents running") and the chats
+ *  list chip (subagent-count.ts counts these same rows) while 6 ran. A running
+ *  count is only true if no running row is ever cut. */
 function rowsForSession(statuses: Iterable<Status>, sessionPath: string, now: number, alive: typeof pidAlive): AgentRun[] {
-  const runs: AgentRun[] = [];
+  const running: AgentRun[] = [];
+  const finished: AgentRun[] = [];
   for (const s of statuses) {
     const r = runFromStatus(s, sessionPath, now, alive);
-    if (r) runs.push(r);
+    if (r) (r.endedTs === null ? running : finished).push(r);
   }
-  runs.sort((a, b) => a.ts - b.ts);
-  return runs.slice(-MAX_RUNS);
+  finished.sort((a, b) => a.ts - b.ts);
+  const room = Math.max(0, MAX_RUNS - running.length);
+  return [...running, ...(room ? finished.slice(-room) : [])].sort((a, b) => a.ts - b.ts);
 }
 
 /** This pi session's subagent runs, newest last (the bar's order). Uncached: a
