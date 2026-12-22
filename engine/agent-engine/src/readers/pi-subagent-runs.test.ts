@@ -233,3 +233,77 @@ test("cache: a removed run dir is dropped from the cache", async () => {
   await refreshPiSubagentCache(r, NOW);
   expect(piSubagentRunsCached(SESSION, NOW).map((run) => run.agentId)).toEqual(["f0000002"]);
 });
+
+/* RUN NAMES. pi-subagents (with the run-names change) writes the launching
+ * agent's display name to status.json `name`, already composed with the
+ * workflow's name for a workflow child. The fixture is the relevant fields of
+ * seven status.json files a real pi + pi-subagents wrote in an isolated harness
+ * run on 2026-12-23 (fake model, no network): a named single launch, a legacy
+ * unnamed one, and a named workflow with two parallel children, a sequential
+ * child whose label already carried the workflow name, and a resumed child.
+ * The parent session path is rewritten to a synthetic one. */
+const namedStatuses = JSON.parse(readFileSync(
+  new URL("../fixtures/pi-subagent-named-statuses.json", import.meta.url), "utf8",
+)) as Array<Record<string, unknown> & { runId: string; mode: string; sessionId: string; startedAt: number }>;
+const NAMED_SESSION = namedStatuses[0]!.sessionId;
+
+test("a named run shows the launcher's name verbatim, keeping model and age", () => {
+  const named = namedStatuses.find((s) => s.mode === "single" && s.name === "Workout Timer: build with fixes" && !s.workflowKey)!;
+  const row = runFromStatus(named as never, NAMED_SESSION, named.startedAt + 60_000, () => false)!;
+  expect(row.desc).toBe("Workout Timer: build with fixes");
+  expect(row.model).toBe("fake-1");
+  expect(row.ts).toBe(named.startedAt);
+  expect(row.endedTs).not.toBeNull();
+});
+
+test("real producer statuses: one row per child with workflow context, no wrapper row, legacy fallback kept", async () => {
+  const r = freshRoot();
+  try {
+    for (const s of namedStatuses) {
+      const d = join(r, "async-subagent-runs", s.runId);
+      mkdirSync(d, { recursive: true });
+      // Every run still going (own live pid), so all are counted as running.
+      writeFileSync(join(d, "status.json"), JSON.stringify({ ...s, state: "running", pid: process.pid }));
+    }
+    const now = Math.max(...namedStatuses.map((s) => s.startedAt)) + 1_000;
+    const direct = await readPiSubagentRuns(NAMED_SESSION, r, now);
+    await refreshPiSubagentCache(r, now);
+    expect(piSubagentRunsCached(NAMED_SESSION, now)).toEqual(direct);
+    expect(await piSubagentRunsFresh(NAMED_SESSION, r, now)).toEqual(direct);
+    // 7 statuses, 1 is the workflow wrapper: 6 rows, 6 running, never 7.
+    expect(direct.length).toBe(6);
+    expect(runningCount(direct)).toBe(6);
+    expect(direct.map((row) => row.desc).sort()).toEqual([
+      "Workout Timer: build follow-up",
+      "Workout Timer: build with fixes",
+      "Workout Timer: build with fixes",
+      "Workout Timer: review",
+      "Workout Timer: test",
+      "delegate: HARNESS-CHILD Legacy unnamed launch: refactor the setting...",
+    ]);
+    // the label "Workout Timer: review" was not prefixed a second time
+    expect(direct.some((row) => row.desc.includes("Workout Timer: Workout Timer"))).toBe(false);
+    // two runs with the same name stay two rows with their own ids
+    expect(new Set(direct.map((row) => row.agentId)).size).toBe(6);
+  } finally {
+    rmSync(r, { recursive: true, force: true });
+  }
+});
+
+test("a missing or malformed name falls back to agent + session name; a messy one is flattened", () => {
+  const fallback = "delegate: Verify 318 partner emails";
+  for (const name of [undefined, null, 42, { text: "x" }, ["a"], "", "   ", "\n\t\u0007"]) {
+    expect(runFromStatus(status("m-bad", { name }) as never, SESSION, NOW)?.desc).toBe(fallback);
+  }
+  expect(runFromStatus(status("m-ctl", { name: "Workout\nTimer:\u001b[31m  build\u202e" }) as never, SESSION, NOW)?.desc)
+    .toBe("Workout Timer: [31m build");
+  const long = runFromStatus(status("m-long", { name: "x".repeat(500) }) as never, SESSION, NOW)!.desc;
+  expect(long.length).toBe(120);
+  expect(long.endsWith("...")).toBe(true);
+});
+
+test("a named workflow wrapper alone is still never a row or a count", () => {
+  const wrapper = namedStatuses.find((s) => s.mode === "workflow")!;
+  expect(wrapper.name).toBe("Workout Timer");
+  expect(runFromStatus({ ...wrapper, state: "running" } as never, NAMED_SESSION, wrapper.startedAt + 1, () => true)).toBeNull();
+});

@@ -1,0 +1,216 @@
+[
+  {
+    "runId": "1f7519a3-fc72-4882-93b9-d086a1005fbb",
+    "mode": "single",
+    "state": "complete",
+    "startedAt": 1797974407686,
+    "endedAt": 1797974407830,
+    "lastUpdate": 1797974407830,
+    "totalTokens": {
+      "input": 10,
+      "output": 5,
+      "total": 15,
+      "window": 10,
+      "windowPeak": 10
+    },
+    "pid": 38,
+    "sessionId": "/home/me/.pi/agent/sessions/--home-me-workout-timer--/2026-12-23T02-50-00-000Z_01a2synthetic.jsonl",
+    "steps": [
+      {
+        "agent": "delegate",
+        "sessionName": "delegate: HARNESS-CHILD Legacy unnamed launch: refactor the setting...",
+        "model": "fake/fake-1",
+        "status": "complete"
+      }
+    ]
+  },
+  {
+    "runId": "c8ec9fb8-3284-4e29-94a1-64f260b00dba",
+    "mode": "single",
+    "state": "complete",
+    "name": "Workout Timer: build with fixes",
+    "startedAt": 1797974407660,
+    "endedAt": 1797974407829,
+    "lastUpdate": 1797974407829,
+    "totalTokens": {
+      "input": 10,
+      "output": 5,
+      "total": 15,
+      "window": 10,
+      "windowPeak": 10
+    },
+    "pid": 31,
+    "sessionId": "/home/me/.pi/agent/sessions/--home-me-workout-timer--/2026-12-23T02-50-00-000Z_01a2synthetic.jsonl",
+    "steps": [
+      {
+        "agent": "delegate",
+        "sessionName": "Workout Timer: build with fixes",
+        "model": "fake/fake-1",
+        "status": "complete"
+      }
+    ]
+  },
+  {
+    "runId": "04409cd0-d718-4c7b-bbf1-134a7bb9c4f0",
+    "mode": "single",
+    "state": "complete",
+    "name": "Workout Timer: build follow-up",
+    "parentWorkflowRunId": "a07d6d53-24fe-4b11-9ab3-6e969087b50d",
+    "workflowKey": "build-followup",
+    "revivedFrom": "1a07dcd7-b61c-4503-99d1-f41c4106c810",
+    "startedAt": 1797974455600,
+    "endedAt": 1797974455902,
+    "lastUpdate": 1797974455902,
+    "totalTokens": {
+      "input": 10,
+      "output": 5,
+      "total": 15,
+      "window": 10,
+      "windowPeak": 10
+    },
+    "pid": 74,
+    "sessionId": "/home/me/.pi/agent/sessions/--home-me-workout-timer--/2026-12-23T02-50-00-000Z_01a2synthetic.jsonl",
+    "steps": [
+      {
+        "agent": "delegate",
+        "sessionName": "Workout Timer: build follow-up",
+        "model": "fake/fake-1",
+        "status": "complete"
+      }
+    ]
+  },
+  {
+    "runId": "1a07dcd7-b61c-4503-99d1-f41c4106c810",
+    "mode": "single",
+    "state": "complete",
+    "name": "Workout Timer: build with fixes",
+    "parentWorkflowRunId": "a07d6d53-24fe-4b11-9ab3-6e969087b50d",
+    "workflowKey": "build",
+    "startedAt": 1797974453445,
+    "endedAt": 1797974453588,
+    "lastUpdate": 1797974453588,
+    "totalTokens": {
+      "input": 10,
+      "output": 5,
+      "total": 15,
+      "window": 10,
+      "windowPeak": 10
+    },
+    "pid": 35,
+    "sessionId": "/home/me/.pi/agent/sessions/--home-me-workout-timer--/2026-12-23T02-50-00-000Z_01a2synthetic.jsonl",
+    "steps": [
+      {
+        "agent": "delegate",
+        "sessionName": "Workout Timer: build with fixes",
+        "model": "fake/fake-1",
+        "status": "complete"
+      }
+    ]
+  },
+  {
+    "runId": "7c08790f-a43a-4467-b7ec-9cf9cb92bfed",
+    "mode": "single",
+    "state": "complete",
+    "name": "Workout Timer: review",
+    "parentWorkflowRunId": "a07d6d53-24fe-4b11-9ab3-6e969087b50d",
+    "workflowKey": "review",
+    "startedAt": 1797974454435,
+    "endedAt": 1797974454563,
+    "lastUpdate": 1797974454563,
+    "totalTokens": {
+      "input": 10,
+      "output": 5,
+      "total": 15,
+      "window": 10,
+      "windowPeak": 10
+    },
+    "pid": 61,
+    "sessionId": "/home/me/.pi/agent/sessions/--home-me-workout-timer--/2026-12-23T02-50-00-000Z_01a2synthetic.jsonl",
+    "steps": [
+      {
+        "agent": "delegate",
+        "sessionName": "Workout Timer: review",
+        "model": "fake/fake-1",
+        "status": "complete"
+      }
+    ]
+  },
+  {
+    "runId": "a07d6d53-24fe-4b11-9ab3-6e969087b50d",
+    "mode": "workflow",
+    "state": "complete",
+    "name": "Workout Timer",
+    "startedAt": 1797974452765,
+    "endedAt": 1797974455969,
+    "lastUpdate": 1797974455972,
+    "totalTokens": {
+      "input": 40,
+      "output": 20,
+      "total": 60
+    },
+    "pid": 19,
+    "sessionId": "/home/me/.pi/agent/sessions/--home-me-workout-timer--/2026-12-23T02-50-00-000Z_01a2synthetic.jsonl",
+    "steps": [
+      {
+        "agent": "delegate",
+        "sessionName": "Workout Timer: build with fixes",
+        "label": "build with fixes",
+        "workflowKey": "build",
+        "runId": "1a07dcd7-b61c-4503-99d1-f41c4106c810",
+        "status": "completed"
+      },
+      {
+        "agent": "delegate",
+        "sessionName": "Workout Timer: test",
+        "label": "test",
+        "workflowKey": "test",
+        "runId": "d10e25ed-ba79-467a-808c-381951168439",
+        "status": "completed"
+      },
+      {
+        "agent": "delegate",
+        "sessionName": "Workout Timer: review",
+        "label": "Workout Timer: review",
+        "workflowKey": "review",
+        "runId": "7c08790f-a43a-4467-b7ec-9cf9cb92bfed",
+        "status": "completed"
+      },
+      {
+        "agent": "delegate",
+        "sessionName": "Workout Timer: build follow-up",
+        "label": "build follow-up",
+        "workflowKey": "build-followup",
+        "runId": "04409cd0-d718-4c7b-bbf1-134a7bb9c4f0",
+        "status": "completed"
+      }
+    ]
+  },
+  {
+    "runId": "d10e25ed-ba79-467a-808c-381951168439",
+    "mode": "single",
+    "state": "complete",
+    "name": "Workout Timer: test",
+    "parentWorkflowRunId": "a07d6d53-24fe-4b11-9ab3-6e969087b50d",
+    "workflowKey": "test",
+    "startedAt": 1797974453468,
+    "endedAt": 1797974453596,
+    "lastUpdate": 1797974453596,
+    "totalTokens": {
+      "input": 10,
+      "output": 5,
+      "total": 15,
+      "window": 10,
+      "windowPeak": 10
+    },
+    "pid": 41,
+    "sessionId": "/home/me/.pi/agent/sessions/--home-me-workout-timer--/2026-12-23T02-50-00-000Z_01a2synthetic.jsonl",
+    "steps": [
+      {
+        "agent": "delegate",
+        "sessionName": "Workout Timer: test",
+        "model": "fake/fake-1",
+        "status": "complete"
+      }
+    ]
+  }
+]

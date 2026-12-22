@@ -2,8 +2,9 @@
  *
  * pi-subagents (the npm package pi agents run their subagents through) writes
  * each background run's live state to <root>/async-subagent-runs/<runId>/
- * status.json: the parent session file (sessionId), state, start/end, the
- * agent, task title and model per step, token totals and the runner pid. That
+ * status.json: the parent session file (sessionId), state, start/end, the run's
+ * display name (`name`, newer pi-subagents), the agent, task title and model per
+ * step, token totals and the runner pid. That
  * is the same fact claude's transcript gives readAgentRuns, so a pi pane's runs
  * are read straight from there and shaped as AgentRun rows the bar already
  * renders. There is no stop from the bar (owner, 2026-09-24): ask the agent.
@@ -31,7 +32,7 @@ export function piSubagentsRoot(env: Record<string, string | undefined> = proces
 
 type Step = { agent?: string; sessionName?: string; model?: string };
 type Status = {
-  runId?: string; sessionId?: string; mode?: string; state?: string; pid?: number;
+  runId?: string; sessionId?: string; mode?: string; state?: string; pid?: number; name?: unknown;
   startedAt?: number; endedAt?: number; lastUpdate?: number;
   steps?: Step[]; totalTokens?: { total?: number };
 };
@@ -39,6 +40,22 @@ type Status = {
 function pidAlive(pid: unknown): boolean {
   if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 1) return false;
   try { process.kill(pid, 0); return true; } catch (e) { return (e as { code?: string }).code === "EPERM"; }
+}
+
+// The run's display name as pi-subagents records it (status.json `name`): the
+// short name the LAUNCHING agent gave the run, already composed with its
+// workflow's name for a workflow child ("Workout Timer: build with fixes").
+// Shown verbatim. It is display data, so anything that is not a non-empty
+// string is ignored and the row falls back to agent + session name, as for runs
+// launched before names existed. Control characters and runs of whitespace are
+// flattened so one bad record cannot break the one-line row.
+const NAME_CAP = 120;
+function displayName(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  // eslint-disable-next-line no-control-regex
+  const flat = v.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!flat) return null;
+  return flat.length > NAME_CAP ? `${flat.slice(0, NAME_CAP - 3)}...` : flat;
 }
 
 function tokensLabel(n: unknown): string | null {
@@ -68,7 +85,7 @@ export function runFromStatus(s: Status, sessionPath: string, now: number, alive
     toolUseId: `pi-subagent:${s.runId}`,
     agentId: s.runId,
     ts: startedAt,
-    desc: title ? `${agent}: ${title}` : agent,
+    desc: displayName(s.name) ?? (title ? `${agent}: ${title}` : agent),
     endedTs,
     tokens: tokensLabel(s.totalTokens?.total),
     source: "pi",
