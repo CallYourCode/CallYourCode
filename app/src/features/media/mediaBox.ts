@@ -140,12 +140,20 @@ export function setTunnelSrc(img: HTMLImageElement, url: string, need?: Need): v
   };
   // The loading surface has to beat the box's own `bg-[#000]!` (the photo's
   // letterbox), or the wait paints as a black box: inline, important.
+  // The box marked loading is remembered: a row rebuilt while the picture is
+  // still on its way moves an older <img> into this box (carryStillImages)
+  // and detaches this one, and this element must still clear the box it marked.
+  let marked: HTMLElement | null = null;
   const loading = (on: boolean) => {
+    for (const box of new Set([marked, mediaBox()])) {
+      if (!box) continue;
+      box.classList.remove(...ALL_MEDIA_LOADING_BG, MEDIA_LOADING_PULSE);
+      box.style.removeProperty('background-color');
+    }
+    marked = null;
     const box = mediaBox();
-    if (!box) return;
-    box.classList.remove(...ALL_MEDIA_LOADING_BG, MEDIA_LOADING_PULSE);
-    box.style.removeProperty('background-color');
-    if (!on) return;
+    if (!on || !box) return;
+    marked = box;
     const theme = currentPresentationTheme();
     box.classList.add(MEDIA_SURFACE_BG[theme], MEDIA_LOADING_PULSE);
     box.style.setProperty('background-color', MEDIA_SURFACE_HEX[theme], 'important');

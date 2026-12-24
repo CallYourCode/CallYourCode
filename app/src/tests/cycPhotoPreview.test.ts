@@ -188,6 +188,22 @@ describe('chat photos', () => {
     expect(gone.dataset.cycMediaUrl).toBe('http://127.0.0.1:1/upload/g');
     expect(decoded).toHaveLength(0);
   });
+  test('a row rebuilt while its preview is on the way never leaves the box pulsing', async () => {
+    let finish!: (b: Blob) => void;
+    imageBlob.mockReturnValueOnce(new Promise<Blob>((r) => (finish = r)));
+    const fresh = box();
+    const holder = fresh.parentElement!;
+    setTunnelSrc(fresh, 'http://127.0.0.1:1/upload/c', {w: 320, h: 320, fit: 'cover'});
+    expect(holder.className).toMatch(/cyc-media-pulse/);
+    // carryStillImages: an older, already painted <img> takes this box
+    const old = document.createElement('img');
+    old.className = 'cyc-still';
+    fresh.replaceWith(old);
+    finish(new File(['z'], 'c.jpg', {type: 'image/jpeg'}));
+    await vi.waitFor(() => expect(fresh.src).toMatch(/preview$/));
+    expect(holder.className).not.toMatch(/cyc-media-pulse/);
+    expect(holder.style.backgroundColor).toBe('');
+  });
   test('without a box the original is painted, as before', async () => {
     const img = box();
     setTunnelSrc(img, 'http://127.0.0.1:1/upload/y');
