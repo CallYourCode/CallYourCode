@@ -253,6 +253,35 @@ export function createComposerBlocks(deps: ComposerBlocksDeps) {
     renderBlocks();
   };
 
+  // An attachment's chip is built once per staged file and moved, not rebuilt,
+  // by every later render. Rebuilt on each render, a pick of N photos minted
+  // N(N+1)/2 object URLs and <img> loads of the full originals (496 for 31,
+  // every one live at once), and each load holds its own copy of the bytes. A
+  // 31-photo pick then booted a fresh page on the owner's iPhone (2026-12-24,
+  // dev 726ju) and got WebKit's content process OOM-killed in a 2 GB sandbox
+  // (scratchpad/photo-batch). `chipFile` names the file a chip shows, so a HEIC
+  // chip is rebuilt once its JPEG replaces it.
+  const chipFile = new WeakMap<HTMLElement, File>();
+  const unpaintChip = new WeakMap<HTMLElement, () => void>();
+  // Repaint the chip's themed surface on live day/night flips. A detached chip's
+  // painter is pruned at the next flip, so a chip coming back re-registers.
+  const paintChipTheme = (st: Staged, chip: HTMLElement) => {
+    unpaintChip.get(chip)?.();
+    unpaintChip.set(
+      chip,
+      registerThemePainter(chip, () => applyChipSurface(st))
+    );
+  };
+  const chipOf = (block: ComposerBlock & {kind: 'attach'}): HTMLElement => {
+    const st = block.staged;
+    if (st.chip && chipFile.get(st.chip) === st.file) {
+      paintChipTheme(st, st.chip);
+      paintChip(st);
+      return st.chip;
+    }
+    return attachChip(block);
+  };
+
   const attachChip = (block: ComposerBlock & {kind: 'attach'}): HTMLElement => {
     const st = block.staged;
     const chip = h(
@@ -260,9 +289,8 @@ export function createComposerBlocks(deps: ComposerBlocksDeps) {
       'cyc-attach-chip cyc-block-chip relative flex max-w-56 flex-none items-center gap-1.5 rounded-2xl bg-[var(--cyc-text-muted-tint)] pt-1 pr-1 pb-1 pl-2'
     );
     st.chip = chip;
-    // Repaint the chip's themed surface on live day/night flips; pruned when the
-    // chip detaches on the next re-render.
-    registerThemePainter(chip, () => applyChipSurface(st));
+    chipFile.set(chip, st.file);
+    paintChipTheme(st, chip);
     const remove = removeBtn('cyc-attach-remove w-6! h-6!', st.fromPage?.label ?? st.file.name);
     remove.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -308,7 +336,22 @@ export function createComposerBlocks(deps: ComposerBlocksDeps) {
       const url = URL.createObjectURL(st.file);
       img.src = url;
 
-      img.addEventListener('load', () => URL.revokeObjectURL(url), {once: true});
+      // The element keeps the loaded picture; the URL is only the way in. The
+      // load also gives the picture's displayed size (EXIF orientation applied),
+      // read from its header without a second decode of the original.
+      const revoke = () => URL.revokeObjectURL(url);
+      img.addEventListener(
+        'load',
+        () => {
+          revoke();
+          if (chipFile.get(chip) === st.file && img.naturalWidth > 0 && img.naturalHeight > 0) {
+            st.width = img.naturalWidth;
+            st.height = img.naturalHeight;
+          }
+        },
+        {once: true}
+      );
+      img.addEventListener('error', revoke, {once: true});
       chip.append(img);
     } else {
       chip.append(makeIcon('document'));
@@ -568,7 +611,7 @@ export function createComposerBlocks(deps: ComposerBlocksDeps) {
     for (const b of blocks) {
       blocksRow.append(
         b.kind === 'attach'
-          ? attachChip(b)
+          ? chipOf(b)
           : b.kind === 'reply'
             ? replyCard(b)
             : b.kind === 'quote'
@@ -587,12 +630,17 @@ export function createComposerBlocks(deps: ComposerBlocksDeps) {
     if (!handingBack) for (const fn of blockSubs) fn();
   }
 
-  const beginUploadAndDims = (st: Staged) => {
-    const f = st.file;
-    beginUpload(st);
-    renderBlocks();
-    if (f.type.startsWith('image/') && typeof createImageBitmap === 'function') {
-      void createImageBitmap(f, {imageOrientation: 'from-image'}).then(
+  // A chip's thumbnail load gives an image its displayed dimensions (above). A
+  // page answer's chip has no thumbnail, so its image is measured with a
+  // full-size decode, and these decodes run one after another, never together:
+  // a decode per image started all at once held up to N full-size bitmaps at
+  // the same time (48 MB each for a 12 MP photo; Chromium decodes them in
+  // parallel), and a 31-photo pick got Chromium's renderer OOM-killed in a 2 GB
+  // sandbox with 29 of them in flight (scratchpad/photo-batch).
+  let measuring: Promise<void> = Promise.resolve();
+  const measure = (st: Staged, f: File) => {
+    measuring = measuring.then(() =>
+      createImageBitmap(f, {imageOrientation: 'from-image'}).then(
         (bmp) => {
           if (bmp.width > 0 && bmp.height > 0) {
             st.width = bmp.width;
@@ -601,7 +649,16 @@ export function createComposerBlocks(deps: ComposerBlocksDeps) {
           bmp.close();
         },
         () => {}
-      );
+      )
+    );
+  };
+
+  const beginUploadAndDims = (st: Staged) => {
+    const f = st.file;
+    beginUpload(st);
+    renderBlocks();
+    if (st.fromPage && f.type.startsWith('image/') && typeof createImageBitmap === 'function') {
+      measure(st, f);
     }
   };
 

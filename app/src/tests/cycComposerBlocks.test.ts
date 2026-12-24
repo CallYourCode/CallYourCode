@@ -12,6 +12,7 @@ import {
   createComposerBlocks,
   type ComposerBlocksDeps
 } from '../features/composer/components/composerBlocks';
+import {setPresentationTheme, themePainterCount} from '../components/presentation';
 
 // jsdom's Blob has no arrayBuffer(); read through FileReader as browsers would.
 Blob.prototype.arrayBuffer ??= function (this: Blob) {
@@ -187,6 +188,148 @@ describe('picking a file', () => {
     expect(picked()[0][1]).toMatchObject({picker: 'file', readOk: false});
     expect(api.staged()).toHaveLength(0);
     expect(toast.mock.calls[0][0]).toBe("This file can't be read on this phone.");
+  });
+});
+// The owner's 31-photo pick (2026-12-24, dev 726ju) booted a fresh page every
+// time. Each stage re-rendered every chip with a fresh object URL and <img>
+// load of the full original (31 picks: 496 loads live at once), and every
+// image got a full-size createImageBitmap at the same moment.
+describe('a large photo batch', () => {
+  const photos = (n: number) => Array.from({length: n}, (_, i) => png(`IMG_${4100 + i}.JPG`));
+  test('31 photos mint 31 thumbnail loads, one per photo, and keep their order', () => {
+    const {api} = makeBlocks();
+    const files = photos(31);
+    for (const f of files) api.stage(f);
+    expect(URL.createObjectURL).toHaveBeenCalledTimes(31);
+    expect((URL.createObjectURL as any).mock.calls.map(([f]: [File]) => f)).toEqual(files);
+    const chips = [...api.blocksRow.querySelectorAll('.cyc-attach-chip')];
+    expect(chips.map((c) => c.querySelector('.cyc-attach-name').textContent)).toEqual(
+      files.map((f) => f.name)
+    );
+    expect(api.blocksRow.querySelectorAll('img.cyc-attach-thumb')).toHaveLength(31);
+    expect(api.staged().map((s) => s.file)).toEqual(files);
+  });
+  test('a later render moves the same chips: no new loads, remove keeps the rest', () => {
+    const {api} = makeBlocks();
+    for (const f of photos(5)) api.stage(f);
+    const before = [...api.blocksRow.querySelectorAll('.cyc-attach-chip')];
+    api.addQuote('and a quote');
+    api.blocksRow.querySelectorAll<HTMLElement>('.cyc-attach-remove')[1].click();
+    expect(URL.createObjectURL).toHaveBeenCalledTimes(5);
+    const after = [...api.blocksRow.querySelectorAll('.cyc-attach-chip')];
+    expect(after).toEqual([before[0], before[2], before[3], before[4]]);
+    expect(api.staged().map((s) => s.file.name)).toEqual([
+      'IMG_4100.JPG',
+      'IMG_4102.JPG',
+      'IMG_4103.JPG',
+      'IMG_4104.JPG'
+    ]);
+  });
+  test('a chip handed back after a switch is the same chip, repainted for the current theme', () => {
+    setPresentationTheme('day');
+    const {api, composerRows} = makeBlocks({onStage: () => Promise.reject(new Error('refused'))});
+    document.body.append(composerRows);
+    api.stage(png());
+    return Promise.resolve().then(async () => {
+      await Promise.resolve();
+      const chip = api.blocksRow.querySelector('.cyc-attach-chip');
+      expect(chip.classList.contains('bg-[#d64246]!')).toBe(true);
+      const held = api.getBlocks();
+      api.setBlocks([]);
+      setPresentationTheme('night');
+      const painters = themePainterCount();
+      api.setBlocks(held);
+      expect(api.blocksRow.querySelector('.cyc-attach-chip')).toBe(chip);
+      expect(chip.classList.contains('bg-[#ff6262]!')).toBe(true);
+      expect(themePainterCount()).toBe(painters + 1);
+      api.renderBlocks();
+      expect(themePainterCount()).toBe(painters + 1);
+      setPresentationTheme('day');
+      expect(chip.classList.contains('bg-[#d64246]!')).toBe(true);
+      composerRows.remove();
+    });
+  });
+  test('a HEIC chip is rebuilt once, for its JPEG', async () => {
+    (window as any).__cycHeicDecoder = async () => new Blob(['j'], {type: 'image/jpeg'});
+    try {
+      const {api} = makeBlocks();
+      api.stage(new File(['h'], 'IMG_1.HEIC', {type: 'image/heic'}));
+      const first = api.blocksRow.querySelector('.cyc-attach-chip');
+      await vi.waitFor(() => expect(api.staged()[0].file.name).toBe('IMG_1.jpg'));
+      const chip = api.blocksRow.querySelector('.cyc-attach-chip');
+      expect(chip).not.toBe(first);
+      expect(chip.querySelector('.cyc-attach-name').textContent).toBe('IMG_1.jpg');
+      expect(URL.createObjectURL).toHaveBeenCalledTimes(2);
+    } finally {
+      delete (window as any).__cycHeicDecoder;
+    }
+  });
+  test("a thumbnail's load gives the displayed dimensions, with no second decode", () => {
+    const was = (globalThis as any).createImageBitmap;
+    (globalThis as any).createImageBitmap = vi.fn();
+    try {
+      const {api} = makeBlocks();
+      const files = photos(31);
+      for (const f of files) api.stage(f);
+      const imgs = [...api.blocksRow.querySelectorAll<HTMLImageElement>('img.cyc-attach-thumb')];
+      imgs.forEach((img, i) => {
+        Object.defineProperty(img, 'naturalWidth', {value: i % 3 === 2 ? 3024 : 4032});
+        Object.defineProperty(img, 'naturalHeight', {value: i % 3 === 2 ? 4032 : 3024});
+        img.dispatchEvent(new Event('load'));
+      });
+      expect(createImageBitmap).not.toHaveBeenCalled();
+      expect(api.staged().map((s) => [s.width, s.height])).toEqual(
+        files.map((_, i) => (i % 3 === 2 ? [3024, 4032] : [4032, 3024]))
+      );
+      expect(URL.revokeObjectURL).toHaveBeenCalledTimes(31);
+    } finally {
+      (globalThis as any).createImageBitmap = was;
+    }
+  });
+  test("page answers' images are decoded one at a time, every image, in order", async () => {
+    const pending: {f: File; done: (b: unknown) => void}[] = [];
+    const was = (globalThis as any).createImageBitmap;
+    (globalThis as any).createImageBitmap = vi.fn(
+      (f: File) => new Promise((done) => pending.push({f, done}))
+    );
+    try {
+      const {api} = makeBlocks();
+      const files = photos(4);
+      for (const f of files) api.stage(f, {label: f.name, page: 'quiz'});
+      await Promise.resolve();
+      for (let i = 0; i < files.length; i++) {
+        expect(createImageBitmap).toHaveBeenCalledTimes(i + 1);
+        expect(pending[i].f).toBe(files[i]);
+        pending[i].done({width: 40 + i, height: 30, close: vi.fn()});
+        await vi.waitFor(() => expect(api.staged()[i].width).toBe(40 + i));
+        await Promise.resolve();
+      }
+      expect(api.staged().map((s) => [s.width, s.height])).toEqual([
+        [40, 30],
+        [41, 30],
+        [42, 30],
+        [43, 30]
+      ]);
+    } finally {
+      (globalThis as any).createImageBitmap = was;
+    }
+  });
+  test('a page image that cannot be decoded does not hold up the next one', async () => {
+    const was = (globalThis as any).createImageBitmap;
+    let n = 0;
+    (globalThis as any).createImageBitmap = vi.fn(() =>
+      ++n === 1
+        ? Promise.reject(new Error('undecodable'))
+        : Promise.resolve({width: 8, height: 6, close: vi.fn()})
+    );
+    try {
+      const {api} = makeBlocks();
+      for (const f of photos(2)) api.stage(f, {label: f.name, page: 'quiz'});
+      await vi.waitFor(() => expect(api.staged()[1].width).toBe(8));
+      expect(api.staged()[0].width).toBeUndefined();
+    } finally {
+      (globalThis as any).createImageBitmap = was;
+    }
   });
 });
 describe('quotes and replies', () => {
