@@ -1,5 +1,5 @@
-import {engineObjectUrl, whenEngineReady} from '../../engine/contract';
-import {cachedImageUrl} from './imageCache';
+import {engineImageBlob, engineObjectUrl, whenEngineReady} from '../../engine/contract';
+import {cachedImageBlob, cachedImageUrl} from './imageCache';
 import {MEDIA_RETRY_WINDOW_MS, MEDIA_RETRY_BACKOFF_MS} from '@/shared/mediaRetry';
 
 // One resolution order for every picture the app paints, the bubble and the
@@ -112,6 +112,30 @@ export async function resolveImageSource(
     } catch (err) {
       const status = (err as {status?: number} | null)?.status;
       // The engine answered and does not have it.
+      if (status === 404) throw new ImageResolveError('gone', key, 404);
+      if (Date.now() >= deadline) throw new ImageResolveError('wire-down', key, status);
+      opts.onWaiting?.();
+      await sleep(MEDIA_RETRY_BACKOFF_MS);
+    }
+  }
+}
+
+// The original's BYTES for an engine URL, in the same order and behind the same
+// wire wait and retry window as resolveImageSource: the image cache, then the
+// sealed wire (filling the cache). What a preview is made from; the viewer and
+// downloads keep resolving the original itself.
+export async function resolveImageBlob(key: string, opts: ResolveImageOptions = {}): Promise<Blob> {
+  const hit = await cachedImageBlob(key).catch((): Blob | null => null);
+  if (hit) return hit;
+  opts.onWaiting?.();
+  const up = await whenEngineReady(key, opts.wireWaitMs ?? MEDIA_WIRE_WAIT_MS);
+  if (!up) throw new ImageResolveError('wire-down', key);
+  const deadline = Date.now() + (opts.retryWindowMs ?? MEDIA_RETRY_WINDOW_MS);
+  for (;;) {
+    try {
+      return await engineImageBlob(key);
+    } catch (err) {
+      const status = (err as {status?: number} | null)?.status;
       if (status === 404) throw new ImageResolveError('gone', key, 404);
       if (Date.now() >= deadline) throw new ImageResolveError('wire-down', key, status);
       opts.onWaiting?.();

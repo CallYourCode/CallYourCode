@@ -7,15 +7,18 @@ import {startTransferEngine, CHAT} from './transferEngine';
 // the real built app over the real sealed tunnel against the transfer engine.
 // The owner's 31-photo pick (2026-12-24, dev 726ju) booted a fresh page three
 // times before any send: every stage re-rendered every chip with a fresh object
-// URL and <img> load of the full original (496 loads for 31, all live at once)
-// and started a full-size createImageBitmap per photo at the same moment.
+// URL and <img> load of the full original (496 loads for 31, all live at once),
+// started a full-size createImageBitmap per photo at once, and every chip and
+// album tile painted its full original.
 //
-// Asserts, on the picked batch: one thumbnail object URL per photo, never more
-// than one full-size decode in flight, every chip in pick order with a loaded
-// thumbnail; and on the sent message: all 31 files, in order, each byte-equal
-// to what was picked (sha256 checked by the engine at finish and here), with
-// its name and its displayed width and height (portraits carry EXIF
-// orientation 6, so their displayed size is their stored size turned).
+// Asserts, on the picked batch: each picked file gets exactly one object URL
+// (its header-only size probe), never more than one full-size decode in flight,
+// every chip in pick order with a painted thumbnail that is a small preview,
+// not the original; on the sent message: all 31 files, in order, each
+// byte-equal to what was picked (sha256 checked by the engine at finish and
+// here), with its name and its displayed width and height (portraits carry
+// EXIF orientation 6, so their displayed size is their stored size turned);
+// the album's tiles painted from previews; and a tap opens the ORIGINAL.
 //
 // grep token: `photo batch`.
 
@@ -23,14 +26,16 @@ test.skip(({browserName}) => browserName !== 'chromium', 'chromium-only');
 
 const N = 31;
 const PHONE = {width: 390, height: 844};
+const W = 1600;
+const H = 1200;
 
 // Counts only: each wrapper calls the original and returns its result.
 const COUNT_INIT = () => {
-  const w = window as unknown as {__pb: {urls: number; decodes: number; peakDecodes: number}};
-  w.__pb = {urls: 0, decodes: 0, peakDecodes: 0};
+  const w = window as unknown as {__pb: {fileUrls: number; decodes: number; peakDecodes: number}};
+  w.__pb = {fileUrls: 0, decodes: 0, peakDecodes: 0};
   const create = URL.createObjectURL;
   URL.createObjectURL = (obj: Blob | MediaSource) => {
-    if (obj instanceof Blob && obj.type.startsWith('image/')) w.__pb.urls++;
+    if (obj instanceof File && obj.type.startsWith('image/')) w.__pb.fileUrls++;
     return create.call(URL, obj);
   };
   const cib = window.createImageBitmap;
@@ -43,7 +48,7 @@ const COUNT_INIT = () => {
   }) as typeof createImageBitmap;
 };
 
-// A small JPEG with an EXIF APP1 segment carrying the given orientation, so the
+// A JPEG with an EXIF APP1 segment carrying the given orientation, so the
 // displayed size of an orientation-6 photo is its stored size turned.
 function withOrientation(jpeg: Buffer, orientation: number): Buffer {
   const tiff = Buffer.from([
@@ -85,37 +90,51 @@ function withOrientation(jpeg: Buffer, orientation: number): Buffer {
 async function makePhotos(
   page: Page
 ): Promise<{name: string; buffer: Buffer; w: number; h: number}[]> {
-  const jpegs = await page.evaluate(async (n) => {
-    const out: string[] = [];
-    for (let i = 0; i < n; i++) {
-      const c = document.createElement('canvas');
-      c.width = 96;
-      c.height = 72;
-      const ctx = c.getContext('2d')!;
-      ctx.fillStyle = `hsl(${(i * 37) % 360} 70% 50%)`;
-      ctx.fillRect(0, 0, 96, 72);
-      ctx.fillStyle = '#fff';
-      ctx.fillRect(i % 90, 10, 6, 52);
-      const blob = await new Promise<Blob>((r) => c.toBlob((b) => r(b!), 'image/jpeg', 0.9));
-      const bytes = new Uint8Array(await blob.arrayBuffer());
-      let s = '';
-      for (const b of bytes) s += String.fromCharCode(b);
-      out.push(btoa(s));
-    }
-    return out;
-  }, N);
+  const jpegs = await page.evaluate(
+    async ({n, w, h}) => {
+      const out: string[] = [];
+      for (let i = 0; i < n; i++) {
+        const c = document.createElement('canvas');
+        c.width = w;
+        c.height = h;
+        const ctx = c.getContext('2d')!;
+        const g = ctx.createLinearGradient(0, 0, w, h);
+        g.addColorStop(0, `hsl(${(i * 37) % 360} 70% 50%)`);
+        g.addColorStop(1, `hsl(${(i * 37 + 120) % 360} 70% 40%)`);
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, w, h);
+        ctx.fillStyle = '#fff';
+        ctx.fillRect((i * 40) % (w - 60), 60, 60, h - 120);
+        const blob = await new Promise<Blob>((r) => c.toBlob((b) => r(b!), 'image/jpeg', 0.9));
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        let s = '';
+        for (const b of bytes) s += String.fromCharCode(b);
+        out.push(btoa(s));
+      }
+      return out;
+    },
+    {n: N, w: W, h: H}
+  );
   return jpegs.map((b64, i) => {
     const portrait = i % 3 === 2;
     return {
       name: `IMG_${4100 + i}.JPG`,
       buffer: withOrientation(Buffer.from(b64, 'base64'), portrait ? 6 : 1),
-      w: portrait ? 72 : 96,
-      h: portrait ? 96 : 72
+      w: portrait ? H : W,
+      h: portrait ? W : H
     };
   });
 }
 
-test('photo batch: 31 photos load once each, decode one at a time, and all arrive in order', async ({
+const sizes = (page: Page, sel: string) =>
+  page.$$eval(sel, (imgs) =>
+    (imgs as HTMLImageElement[]).map((i) => ({
+      ok: i.complete && i.naturalWidth > 0,
+      side: Math.max(i.naturalWidth, i.naturalHeight)
+    }))
+  );
+
+test('photo batch: 31 photos load once each, preview small, decode one at a time, all arrive in order', async ({
   page
 }) => {
   test.setTimeout(90_000);
@@ -139,19 +158,24 @@ test('photo batch: 31 photos load once each, decode one at a time, and all arriv
     const chips = page.locator('#cyc-thread-pane .cyc-attach-chip');
     await expect(chips).toHaveCount(N, {timeout: 20_000});
     await expect
-      .poll(() =>
-        page.$$eval(
-          '#cyc-thread-pane .cyc-attach-chip img',
-          (imgs) =>
-            (imgs as HTMLImageElement[]).filter((i) => i.complete && i.naturalWidth > 0).length
-        )
+      .poll(
+        async () =>
+          (await sizes(page, '#cyc-thread-pane .cyc-attach-chip img')).filter((s) => s.ok).length,
+        {
+          timeout: 30_000
+        }
       )
       .toBe(N);
+    const thumbs = await sizes(page, '#cyc-thread-pane .cyc-attach-chip img');
+    expect(
+      Math.max(...thumbs.map((t) => t.side)),
+      'chip thumbnails are previews'
+    ).toBeLessThanOrEqual(256);
 
     const counts = await page.evaluate(
-      () => (window as unknown as {__pb: {urls: number; peakDecodes: number}}).__pb
+      () => (window as unknown as {__pb: {fileUrls: number; peakDecodes: number}}).__pb
     );
-    expect(counts.urls, 'one thumbnail object URL per photo').toBe(N);
+    expect(counts.fileUrls, 'one object URL per picked photo').toBe(N);
     expect(counts.peakDecodes, 'full-size decodes in flight at once').toBeLessThanOrEqual(1);
     expect(
       await chips.locator('.cyc-attach-name').allTextContents(),
@@ -174,12 +198,7 @@ test('photo batch: 31 photos load once each, decode one at a time, and all arriv
         width?: number;
         height?: number;
       }[]
-    ).map((u) => ({
-      name: u.name,
-      sha: eng.finishedShaOf(u.uploadId),
-      w: u.width,
-      h: u.height
-    }));
+    ).map((u) => ({name: u.name, sha: eng.finishedShaOf(u.uploadId), w: u.width, h: u.height}));
     expect(sent).toEqual(
       photos.map((p) => ({
         name: p.name,
@@ -189,6 +208,32 @@ test('photo batch: 31 photos load once each, decode one at a time, and all arriv
       }))
     );
     await expect(chips).toHaveCount(0);
+
+    // the album: every tile painted, from a preview
+    const tile = '#cyc-thread-pane .cyc-message img.cyc-still';
+    await expect
+      .poll(async () => (await sizes(page, tile)).filter((s) => s.ok).length, {timeout: 30_000})
+      .toBe(N);
+    expect(
+      Math.max(...(await sizes(page, tile)).map((t) => t.side)),
+      'album tiles are previews'
+    ).toBeLessThan(W);
+    expect(
+      (await page.evaluate(() => (window as any).__pb.peakDecodes)) as number
+    ).toBeLessThanOrEqual(1);
+
+    // a tap opens the original, at its own size
+    await page.locator('#cyc-thread-pane .cyc-message .cyc-media-box').first().click();
+    await expect
+      .poll(() =>
+        page.$$eval('.cyc-imgview-img', (imgs) =>
+          Math.max(
+            0,
+            ...(imgs as HTMLImageElement[]).filter((i) => i.complete).map((i) => i.naturalWidth)
+          )
+        )
+      )
+      .toBe(photos[0].w);
   } finally {
     await eng.close();
   }

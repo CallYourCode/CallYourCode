@@ -1,4 +1,5 @@
 import {lazy} from '@/shared/lazy';
+import {fullRes} from './fullRes';
 
 type HeicDecoder = (blob: Blob) => Promise<Blob>;
 
@@ -128,5 +129,7 @@ async function convertHeicToJpeg(file: File): Promise<File> {
 // failure (a failed chip that can be retried) instead of silently uploading it.
 export async function heicToJpegForUpload(file: File): Promise<File> {
   if (!isHeic(file)) return file;
-  return convertHeicToJpeg(file);
+  // A conversion decodes the photo at full size and draws it to a full-size
+  // canvas: it runs on the shared full-resolution queue, one at a time.
+  return (await fullRes(() => convertHeicToJpeg(file))) as File;
 }

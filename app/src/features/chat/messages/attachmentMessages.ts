@@ -23,6 +23,8 @@ import {
   paintDocIcon,
   reserveMediaBox,
   setTunnelSrc,
+  singlePhotoNeed,
+  dpr,
   DOC_CHAT_UTILS,
   DOC_ICO_UTILS,
   DOC_NAME_UTILS,
@@ -360,7 +362,6 @@ export function attachmentMessage(
         ) as HTMLImageElement
       );
 
-      setTunnelSrc(img, srcOf(u));
       img.alt = uploadTitle(u);
       img.loading = 'lazy';
       media.append(img);
@@ -424,11 +425,17 @@ export function attachmentMessage(
 
   for (const {el, u, img} of imageMedia) {
     const grid = el.closest('.cyc-multipart-album');
-    if (grid && grid.getAttribute('data-cols') !== '1') {
+    const cols = Number(grid?.getAttribute('data-cols') ?? '1') || 1;
+    if (grid && cols !== 1) {
       el.classList.add('w-auto!', 'aspect-square');
       img.classList.add('object-cover');
+      // A tile paints a preview the size of the tile (the album column is
+      // min(20rem, 62vw) wide), never the original (preview.ts).
+      const tile = Math.ceil((320 / cols) * dpr());
+      setTunnelSrc(img, srcOf(u), {w: tile, h: tile, fit: 'cover'});
       continue;
     }
+    setTunnelSrc(img, srcOf(u), singlePhotoNeed(480));
     // A single image fills the (stretched) album width instead of a fixed sliver,
     // and drops the tight 400px height cap so a tall portrait grows taller rather
     // than letterboxing narrow. Its height follows aspect (reserveMediaBox sets

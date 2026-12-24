@@ -7,7 +7,12 @@ import {fmtTime} from '@/features/chat/content';
 import {tickGlyph} from '@/features/chat/content';
 import {previewText} from '@/features/chat/content';
 import {setFormatted, formatInline} from '@/features/chat/content';
-import {markMissingOnError, reserveMediaBox, setTunnelSrc} from '@/features/media/mediaBox';
+import {
+  markMissingOnError,
+  reserveMediaBox,
+  setTunnelSrc,
+  singlePhotoNeed
+} from '@/features/media/mediaBox';
 import {applyQuoteDecor} from '@/features/chat/quoteDecor';
 import {messageFrameEl, applyMessageState} from './messageFrame';
 
@@ -452,10 +457,11 @@ export function photoMessage(
     ) as HTMLImageElement
   );
 
-  setTunnelSrc(img, src);
   img.alt = alt;
   img.loading = 'lazy';
   media.append(img);
+  // Painted from a preview the size of the box (preview.ts), not the original.
+  setTunnelSrc(img, src, singlePhotoNeed(320));
   media.addEventListener('click', () => onOpen?.(m));
   message.append(media);
   if (caption) {

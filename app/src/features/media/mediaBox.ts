@@ -3,7 +3,18 @@ import {makeIcon} from '../../components/iconGlyphs';
 import {engineCapFetch} from '../../engine/contract';
 import {currentPresentationTheme} from '../../components/presentation';
 import {MEDIA_PRIMARY_BG, MEDIA_SURFACE_BG, MEDIA_SURFACE_HEX, paintOnTheme} from './mediaPaint';
-import {ImageResolveError, isEngineUrl, resolveImageSource} from './resolveImage';
+import {ImageResolveError, isEngineUrl, resolveImageBlob, resolveImageSource} from './resolveImage';
+import {blobKey, canPreview, dpr, previewOf, type Need} from './preview';
+
+export {dpr} from './preview';
+
+// The box a single photo is painted in: up to `cssWidth` wide and 70vh tall
+// (its bubble's caps), in device pixels.
+export function singlePhotoNeed(cssWidth: number): Need {
+  const vh = typeof innerHeight === 'number' && innerHeight > 0 ? innerHeight : 900;
+  return {w: Math.ceil(cssWidth * dpr()), h: Math.ceil(vh * 0.7 * dpr()), fit: 'contain'};
+}
+import {localUploadFile} from '@/features/composer/localUploadUrls';
 
 export {MEDIA_RETRY_WINDOW_MS, MEDIA_WIRE_WAIT_MS} from './resolveImage';
 
@@ -113,7 +124,10 @@ function buildTapCard(onTap: () => void): HTMLDivElement {
   return card;
 }
 
-export function setTunnelSrc(img: HTMLImageElement, url: string): void {
+// `need` (the box the picture is painted in, in device pixels) paints a preview
+// scaled to that box instead of the original (preview.ts); the original stays
+// what the viewer opens. Without it the original is painted, as before.
+export function setTunnelSrc(img: HTMLImageElement, url: string, need?: Need): void {
   if (!url) return;
   // The source this element was painted from, before any resolve/mint step
   // rewrites img.src. The message list matches on it to carry a decoded
@@ -170,13 +184,43 @@ export function setTunnelSrc(img: HTMLImageElement, url: string): void {
     box.append(buildTapCard(() => setTunnelSrc(img, url)));
   };
 
-  if (!isEngineUrl(url)) return apply(url, false);
+  const original = () => {
+    if (!isEngineUrl(url)) return apply(url, false);
 
-  void resolveImageSource({key: url}, {onWaiting: () => loading(true)}).then(
-    (found) => apply(found.src, found.minted),
+    void resolveImageSource({key: url}, {onWaiting: () => loading(true)}).then(
+      (found) => apply(found.src, found.minted),
+      (err: unknown) => {
+        if (err instanceof ImageResolveError && err.reason === 'gone') return giveUp();
+        stall();
+      }
+    );
+  };
+
+  // A local preview URL hands over its picked file at once, so the preview
+  // never depends on that URL outliving the local cache's eviction.
+  const local = url.startsWith('blob:') ? localUploadFile(url) : undefined;
+  if (!need || (!local && !isEngineUrl(url)) || (local && !canPreview(local.type))) {
+    return original();
+  }
+  if (!local && typeof createImageBitmap !== 'function') return original();
+  loading(true);
+  void previewOf(
+    local ? blobKey(local) : url,
+    local ? async () => local : () => resolveImageBlob(url, {onWaiting: () => loading(true)}),
+    need
+  ).then(
+    (p) => {
+      if (p?.blob) apply(URL.createObjectURL(p.blob), true);
+      else original(); // no bigger than its box, or a format kept as it is
+    },
     (err: unknown) => {
-      if (err instanceof ImageResolveError && err.reason === 'gone') return giveUp();
-      stall();
+      if (err instanceof ImageResolveError) {
+        if (err.reason === 'gone') return giveUp();
+        return stall();
+      }
+      // Bytes this browser could not decode into a preview: its own <img>
+      // attempt shows them or raises the existing failure card.
+      original();
     }
   );
 }

@@ -20,6 +20,7 @@ import {openMenu, openSheet, type CycMenuItem} from '../../../components/popupMe
 import {touchCapable} from '@/shared/capabilities';
 import {WebAudioClip} from '../../../audio/webAudioClip';
 import {isHeic, heicToJpegForUpload} from '@/features/media/heic';
+import {blobKey, canPreview, dpr, previewOf} from '@/features/media/preview';
 import {cyclog} from '@/shared/logging';
 import {toast} from '../../../components/widgets';
 import {KIND_CAP, overCap, tooLargeCopy} from '@/engine/transfers/caps';
@@ -200,8 +201,10 @@ export function createComposerBlocks(deps: ComposerBlocksDeps) {
     st.chip?.querySelector('.cyc-attach-thumb')?.classList.toggle('opacity-50', uploading);
     applyChipSurface(st);
 
-    if (st.error && st.nameEl) {
-      st.nameEl.textContent = `${st.fromPage?.label ?? st.file.name}, tap to retry`;
+    // A reused chip outlives its failure: the label is restored once it clears.
+    if (st.nameEl) {
+      const label = st.fromPage?.label ?? st.file.name;
+      st.nameEl.textContent = st.error ? `${label}, tap to retry` : label;
     }
   };
 
@@ -277,9 +280,73 @@ export function createComposerBlocks(deps: ComposerBlocksDeps) {
     if (st.chip && chipFile.get(st.chip) === st.file) {
       paintChipTheme(st, st.chip);
       paintChip(st);
+      wantPreview(block, st.chip);
       return st.chip;
     }
     return attachChip(block);
+  };
+
+  // An image's displayed size (EXIF orientation applied) comes from an unpainted
+  // <img>'s load, which reads the header and decodes no pixels; it is there in
+  // moments, so an immediate Send still carries it.
+  const readDims = (st: Staged, chip: HTMLElement) => {
+    const f = st.file;
+    const probe = new Image();
+    const url = URL.createObjectURL(f);
+    const done = () => URL.revokeObjectURL(url);
+    probe.addEventListener(
+      'load',
+      () => {
+        done();
+        if (chipFile.get(chip) === f && probe.naturalWidth > 0 && probe.naturalHeight > 0) {
+          st.width = probe.naturalWidth;
+          st.height = probe.naturalHeight;
+        }
+      },
+      {once: true}
+    );
+    probe.addEventListener('error', done, {once: true});
+    probe.src = url;
+  };
+
+  // The chip's thumbnail is a preview scaled to its 28 px box (preview.ts),
+  // made on the shared full-resolution queue, never the original: painted, an
+  // original costs its full decode in a browser that decodes at the image's own
+  // size (48 MB for a 12 MP photo). A chip removed, sent or switched away
+  // before its turn is skipped, and asked again if it comes back.
+  const previewAsked = new WeakSet<HTMLImageElement>();
+  const wantPreview = (block: ComposerBlock & {kind: 'attach'}, chip: HTMLElement) => {
+    const img = chip.querySelector<HTMLImageElement>('img.cyc-attach-thumb');
+    const f = block.staged.file;
+    // A HEIC's thumbnail comes with its converted JPEG's chip.
+    if (!img || previewAsked.has(img) || isHeic(f)) return;
+    previewAsked.add(img);
+    const show = (b: Blob) => {
+      const url = URL.createObjectURL(b);
+      const done = () => URL.revokeObjectURL(url);
+      img.addEventListener('load', done, {once: true});
+      img.addEventListener('error', done, {once: true});
+      img.src = url;
+    };
+    // A GIF, an SVG, or a browser without createImageBitmap: the original.
+    if (!canPreview(f.type)) return show(f);
+    const px = Math.ceil(28 * dpr());
+    previewOf(
+      blobKey(f),
+      async () => f,
+      {w: px, h: px, fit: 'cover'},
+      () => !blocks.includes(block)
+    ).then(
+      (p) => {
+        if (!p) {
+          previewAsked.delete(img);
+          return;
+        }
+        show(p.blob ?? f);
+      },
+      // Undecodable here: the chip keeps its plain tile, the file still goes.
+      () => {}
+    );
   };
 
   const attachChip = (block: ComposerBlock & {kind: 'attach'}): HTMLElement => {
@@ -304,6 +371,7 @@ export function createComposerBlocks(deps: ComposerBlocksDeps) {
       if (st.retry) st.retry();
       else beginUpload(st);
     });
+    if (st.file.type.startsWith('image/')) readDims(st, chip);
     if (st.fromPage) {
       chip.classList.add('cyc-attach-frompage', 'ps-1.5!', 'text-white!');
       remove.classList.add('text-white!');
@@ -332,27 +400,13 @@ export function createComposerBlocks(deps: ComposerBlocksDeps) {
       return chip;
     }
     if (st.file.type.startsWith('image/')) {
-      const img = h('img', 'cyc-attach-thumb h-7 w-7 rounded-md object-cover') as HTMLImageElement;
-      const url = URL.createObjectURL(st.file);
-      img.src = url;
-
-      // The element keeps the loaded picture; the URL is only the way in. The
-      // load also gives the picture's displayed size (EXIF orientation applied),
-      // read from its header without a second decode of the original.
-      const revoke = () => URL.revokeObjectURL(url);
-      img.addEventListener(
-        'load',
-        () => {
-          revoke();
-          if (chipFile.get(chip) === st.file && img.naturalWidth > 0 && img.naturalHeight > 0) {
-            st.width = img.naturalWidth;
-            st.height = img.naturalHeight;
-          }
-        },
-        {once: true}
-      );
-      img.addEventListener('error', revoke, {once: true});
+      const img = h(
+        'img',
+        'cyc-attach-thumb h-7 w-7 rounded-md object-cover bg-[var(--cyc-text-muted-tint)]'
+      ) as HTMLImageElement;
+      img.alt = '';
       chip.append(img);
+      wantPreview(block, chip);
     } else {
       chip.append(makeIcon('document'));
     }
@@ -630,36 +684,9 @@ export function createComposerBlocks(deps: ComposerBlocksDeps) {
     if (!handingBack) for (const fn of blockSubs) fn();
   }
 
-  // A chip's thumbnail load gives an image its displayed dimensions (above). A
-  // page answer's chip has no thumbnail, so its image is measured with a
-  // full-size decode, and these decodes run one after another, never together:
-  // a decode per image started all at once held up to N full-size bitmaps at
-  // the same time (48 MB each for a 12 MP photo; Chromium decodes them in
-  // parallel), and a 31-photo pick got Chromium's renderer OOM-killed in a 2 GB
-  // sandbox with 29 of them in flight (scratchpad/photo-batch).
-  let measuring: Promise<void> = Promise.resolve();
-  const measure = (st: Staged, f: File) => {
-    measuring = measuring.then(() =>
-      createImageBitmap(f, {imageOrientation: 'from-image'}).then(
-        (bmp) => {
-          if (bmp.width > 0 && bmp.height > 0) {
-            st.width = bmp.width;
-            st.height = bmp.height;
-          }
-          bmp.close();
-        },
-        () => {}
-      )
-    );
-  };
-
   const beginUploadAndDims = (st: Staged) => {
-    const f = st.file;
     beginUpload(st);
     renderBlocks();
-    if (st.fromPage && f.type.startsWith('image/') && typeof createImageBitmap === 'function') {
-      measure(st, f);
-    }
   };
 
   // Normalize a HEIC attachment through the shared intake helper before it is
@@ -716,7 +743,10 @@ export function createComposerBlocks(deps: ComposerBlocksDeps) {
     if (!files.length) return;
 
     const from = picker === imagePicker ? 'image' : 'file';
-    const readable = await Promise.all(files.map((f) => probePickedFile(f, from)));
+    // One whole-file read at a time: read together, a 31-photo pick held the
+    // whole batch (82 MB on the owner's phone) in memory at once.
+    const readable: boolean[] = [];
+    for (const f of files) readable.push(await probePickedFile(f, from));
     files.forEach((f, i) => {
       if (readable[i]) stage(f);
     });
