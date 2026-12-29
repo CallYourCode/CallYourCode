@@ -7,6 +7,7 @@ import * as transfers from '../transfers/worker';
 import type {TransferRow} from '../transfers/rows';
 import {cyclog} from '@/shared/logging';
 import {
+  abandonLocalUpload,
   aliasLocalUpload,
   localUploadFile,
   localUploadUrl,
@@ -86,13 +87,43 @@ function holdPreview(key: string, file: File, image: boolean): void {
   if (!image) return;
   const url = localUploadUrl(key);
   if (url && localUploadFile(url) === file) return;
-  // A HEIC replaced by its JPEG: the key now shows the JPEG.
-  settleLocalUpload(key);
+  // A HEIC replaced by its JPEG: the key now shows the JPEG. (Settling a key
+  // that holds nothing would tell its waiting tiles no file is coming.)
+  if (url) settleLocalUpload(key);
   rememberLocalUpload(key, file, {pending: true});
 }
 function dropPreview(key: string): void {
   previews.delete(key);
   settleLocalUpload(key);
+}
+
+// A pending photo's local file after a reload: read back from the vault, by
+// its send's intent, and held as at send time. Asked by the bubble's tiles the
+// moment they paint (renderHub, through a pending-local src the tile waits
+// on), so the album paints from the vault at once, not on the next progress
+// tick, delivery or rebuild of the row (none of which repaints a reused row's
+// pictures). One read per key; a key with no image, no intent or no bytes left
+// tells its waiting tiles to stop waiting.
+const restoring = new Map<string, Promise<void>>();
+export function restoreLocalPreview(key: string): Promise<void> {
+  if (previews.has(key)) return Promise.resolve();
+  const running = restoring.get(key);
+  if (running) return running;
+  const job = (async () => {
+    const intent = intents
+      .all()
+      .find(
+        (i) => i.kind === 'send-files' && (i.payload as SendPayload).transferKeys?.includes(key)
+      );
+    const mt = intent ? (intent.payload as SendPayload).attachMeta?.[key] : undefined;
+    if (!mt?.image) return abandonLocalUpload(key);
+    const rec = await clipVault.get(key).catch((): null => null);
+    if (previews.has(key)) return;
+    if (!rec) return abandonLocalUpload(key);
+    holdPreview(key, new File([rec.blob], mt.name, {type: rec.mime}), true);
+  })().finally(() => restoring.delete(key));
+  restoring.set(key, job);
+  return job;
 }
 
 // An upload id the engine has never seen: the transfer key of a send whose
@@ -542,16 +573,11 @@ drain.registerExecutor('send-files', async (intent: Intent): Promise<DrainOutcom
     if (row) {
       moving = true;
       // After a reload the image preview is gone with the page: it comes back
-      // from the vault while the row finishes moving.
+      // from the vault while the row finishes moving (the bubble's tiles may
+      // have asked for it first, restoreLocalPreview is the same read).
       if (mt?.image && !previews.has(k)) {
-        const rec = await clipVault.get(k);
+        await restoreLocalPreview(k);
         if (!intents.get(intent.id)) return 'waiting';
-        if (rec) {
-          const file = new File([rec.blob], mt.name, {type: rec.mime});
-          holdPreview(k, file, true);
-          // The bubble painted before this read had nothing local to show.
-          notifyNow();
-        }
       }
       continue;
     }
@@ -566,6 +592,7 @@ drain.registerExecutor('send-files', async (intent: Intent): Promise<DrainOutcom
     const rec = await clipVault.get(k);
     if (!intents.get(intent.id)) return 'waiting';
     if (!rec) {
+      abandonLocalUpload(k);
       missing++;
       continue;
     }
@@ -577,6 +604,7 @@ drain.registerExecutor('send-files', async (intent: Intent): Promise<DrainOutcom
     const ok = await readable(rec.blob);
     if (!intents.get(intent.id)) return 'waiting';
     if (!ok) {
+      abandonLocalUpload(k);
       missing++;
       continue;
     }

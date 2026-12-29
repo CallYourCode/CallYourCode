@@ -9,6 +9,8 @@ import {afterEach, beforeEach, describe, expect, test, vi} from 'vitest';
 const shared = vi.hoisted(() => ({
   vault: new Map<string, {blob: Blob; mime: string}>(),
   previews: [] as string[],
+  abandoned: [] as string[],
+  settled: [] as string[],
   rows: new Map<string, import('../engine/transfers/rows').TransferRow>(),
   resultHandlers: [] as ((row: import('../engine/transfers/rows').TransferRow) => void)[],
   // Keys a test holds in the real worker's enqueue gap: `enqueue` has returned
@@ -37,7 +39,12 @@ vi.mock('@/features/composer/localUploadUrls', () => ({
   },
   localUploadUrl: (): undefined => undefined,
   localUploadFile: (): undefined => undefined,
-  settleLocalUpload: (): void => {}
+  settleLocalUpload: (id: string): void => {
+    shared.settled.push(id);
+  },
+  abandonLocalUpload: (id: string): void => {
+    shared.abandoned.push(id);
+  }
 }));
 
 // An in-memory worker: enqueue writes a queued row; tests flip rows and fire
@@ -103,6 +110,7 @@ import * as sync from '../engine/sync';
 import {conns, renderSubs, sessions, type Conn} from '../engine/store/registry';
 import {
   isLocalTransferKey,
+  restoreLocalPreview,
   sendAttachments,
   wordsMarker,
   __resetForTest
@@ -207,6 +215,8 @@ describe('attachments over the transfer queue', () => {
     vault.clear();
     enqueuing.clear();
     previews.length = 0;
+    shared.abandoned.length = 0;
+    shared.settled.length = 0;
     __resetForTest();
     intents.__resetForTest();
     sync.__resetLiveForTest();
@@ -507,6 +517,43 @@ describe('attachments over the transfer queue', () => {
     expect(opts.words).toEqual(['up-B']);
   });
 
+  test('after a reload a pending photo comes back from the vault on its tile asking, with no drain pass', async () => {
+    const cid = 'cid-restore';
+    plantIntent({
+      cid,
+      sessionId: SID,
+      ts: 1000,
+      text: '',
+      kind: 'text',
+      wire: '',
+      words: [],
+      transferKeys: ['k-a', 'k-b', 'k-c'],
+      attachMeta: {
+        'k-a': {name: 'a.png', mime: 'image/png', size: 300, image: true, at: 0, wireAt: 0},
+        'k-b': {name: 'b.png', mime: 'image/png', size: 300, image: true, at: 0, wireAt: 0},
+        'k-c': {name: 'c.m4a', mime: 'audio/mp4', size: 200, image: false, at: 0, wireAt: 0}
+      }
+    });
+    vault.set('k-a', {blob: png(300), mime: 'image/png'});
+    // k-b's bytes are gone; k-c is not a photo
+    await Promise.all([
+      restoreLocalPreview('k-a'),
+      restoreLocalPreview('k-a'),
+      restoreLocalPreview('k-b'),
+      restoreLocalPreview('k-c'),
+      restoreLocalPreview('k-unknown')
+    ]);
+    expect(previews).toEqual(['k-a']);
+    expect(vi.mocked((await import('../audio/clipVault')).get).mock.calls.map((c) => c[0])).toEqual(
+      ['k-a', 'k-b']
+    );
+    expect(shared.abandoned.sort()).toEqual(['k-b', 'k-c', 'k-unknown']);
+    // holding k-a's file did not first tell its waiting tiles that none was coming
+    expect(shared.settled).toEqual([]);
+    expect(isLocalTransferKey('k-a')).toBe(true);
+    expect(planted.sent).toHaveLength(0);
+  });
+
   test('reload with a row gone before it: failed, nothing re-queued, no wire', async () => {
     const cid = 'cid-gone';
     plantIntent({
@@ -705,6 +752,8 @@ describe('HEIC normalized at the upload chokepoint', () => {
     vault.clear();
     enqueuing.clear();
     previews.length = 0;
+    shared.abandoned.length = 0;
+    shared.settled.length = 0;
     __resetForTest();
     intents.__resetForTest();
     sync.__resetLiveForTest();

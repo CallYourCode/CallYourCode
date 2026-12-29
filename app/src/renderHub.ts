@@ -16,7 +16,7 @@ import {enginePin} from './engine/contract';
 import type {EnginePluginDecl} from './engine/contract';
 import {mergeTabs, rowChipShown} from '@/features/settings/preferences';
 import {uploadKey} from '@/features/chat/content';
-import {localUploadUrl} from '@/features/composer/localUploadUrls';
+import {localUploadUrl, pendingLocalSrc} from '@/features/composer/localUploadUrls';
 import {
   active,
   activeEngineKey,
@@ -705,9 +705,18 @@ export function createRenderHub(deps: RenderHubDeps) {
       // copy only for an id the engine has. A send still moving has transfer
       // keys for ids, which the engine never had: no engine URL is made for
       // one (its 404 painted "Image no longer on disk" over a pending album).
-      const uploadSrc = (uploadId: string) =>
-        localUploadUrl(uploadId) ??
-        (engine.isLocalTransferKey(uploadId) ? '' : engine.uploadUrl(s.id, uploadId));
+      // After a reload such a photo's file is still being read back from the
+      // vault: its tile gets a pending-local src and paints the file itself
+      // once it is there. A reused row is never repainted by a later render,
+      // so an empty src here left the resumed album blank until delivery.
+      const uploadSrc = (u: {uploadId: string; image?: boolean}) => {
+        const local = localUploadUrl(u.uploadId);
+        if (local) return local;
+        if (!engine.isLocalTransferKey(u.uploadId)) return engine.uploadUrl(s.id, u.uploadId);
+        if (!u.image) return '';
+        void engine.restoreLocalPreview(u.uploadId);
+        return pendingLocalSrc(u.uploadId);
+      };
       cs.bracketMessageRender(s.id, () => {
         renderMessages(
           cs.messageListInner,
@@ -718,7 +727,7 @@ export function createRenderHub(deps: RenderHubDeps) {
           media.onOpenFileCard,
           shownEvents,
 
-          (m) => (m.upload ? uploadSrc(m.upload.uploadId) : ''),
+          (m) => (m.upload ? uploadSrc(m.upload) : ''),
 
           (u) => {
             if (u.image) {
@@ -731,14 +740,14 @@ export function createRenderHub(deps: RenderHubDeps) {
               });
               return;
             }
-            const url = uploadSrc(u.uploadId);
+            const url = uploadSrc(u);
             if (url) media.openDocAttachment(u.name, url, u.mime);
           },
           (m) => (m.file ? engine.docUrl(s.id, m.file.docId) + '/raw' : ''),
 
           cs.renderEarlier,
 
-          (_m, u) => uploadSrc(u.uploadId)
+          (_m, u) => uploadSrc(u)
         );
       });
 

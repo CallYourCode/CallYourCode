@@ -14,7 +14,12 @@ export function singlePhotoNeed(cssWidth: number): Need {
   const vh = typeof innerHeight === 'number' && innerHeight > 0 ? innerHeight : 900;
   return {w: Math.ceil(cssWidth * dpr()), h: Math.ceil(vh * 0.7 * dpr()), fit: 'contain'};
 }
-import {localUploadFile} from '@/features/composer/localUploadUrls';
+import {
+  PENDING_LOCAL_SRC,
+  localUploadFile,
+  localUploadUrl,
+  whenLocalUpload
+} from '@/features/composer/localUploadUrls';
 import {cyclog} from '@/shared/logging';
 
 export {MEDIA_RETRY_WINDOW_MS, MEDIA_WIRE_WAIT_MS} from './resolveImage';
@@ -164,6 +169,27 @@ export function setTunnelSrc(img: HTMLImageElement, url: string, need?: Need): v
   const awaits = img.classList.contains('cyc-still');
   if (awaits) img.classList.add('invisible');
   const reveal = () => img.classList.remove('invisible');
+
+  // A pending photo whose file is still being read back from the vault (after
+  // a reload): the tile pulses, and paints the file's preview the moment it is
+  // there, by itself. Its row is not rebuilt for that (a reused row's pictures
+  // are never repainted by later renders), so without this the resumed album
+  // stayed blank until delivery. The answer may come before the row is in the
+  // document (the file was already back), so it is not gated on that; an
+  // element painted with another source since is left alone. No file coming
+  // (its bytes are gone, or its send went): the pulse stops; the row says what
+  // happened.
+  if (url.startsWith(PENDING_LOCAL_SRC)) {
+    const id = url.slice(PENDING_LOCAL_SRC.length);
+    loading(true);
+    void whenLocalUpload(id).then((file) => {
+      if (img.dataset.cycSrc !== url) return;
+      const local = file ? localUploadUrl(id) : undefined;
+      if (!local) return loading(false);
+      setTunnelSrc(img, local, need);
+    });
+    return;
+  }
   const apply = (u: string, minted: boolean) => {
     loading(false);
     if (minted) {

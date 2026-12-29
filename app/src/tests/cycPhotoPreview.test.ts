@@ -15,7 +15,13 @@ vi.mock('../features/media/resolveImage', async (orig) => ({
 import {fullRes} from '../features/media/fullRes';
 import {previewOf, resetPreviewCache, canPreview} from '../features/media/preview';
 import {setTunnelSrc} from '../features/media/mediaBox';
-import {rememberLocalUpload, localUploadUrl} from '../features/composer/localUploadUrls';
+import {
+  abandonLocalUpload,
+  pendingLocalSrc,
+  rememberLocalUpload,
+  localUploadUrl,
+  __localUploadStats
+} from '../features/composer/localUploadUrls';
 
 // Chat photos and composer chips paint previews scaled to their box, made one
 // full-size decode at a time; the original stays what the viewer opens.
@@ -219,6 +225,56 @@ describe('chat photos', () => {
     expect(img.getAttribute('src')).toBeNull();
     expect(img.classList.contains('cyc-off')).toBe(true);
     expect(img.parentElement!.textContent).toContain("This image can't be shown here");
+  });
+  // After a reload a pending album paints before its files are read back from
+  // the vault, and a reused row is never repainted by later renders: the tile
+  // has to paint the file itself when it is there (verifier B1: 53 tiles black
+  // or broken until delivery).
+  test('a pending photo whose file is already back paints even if its row joins the document later', async () => {
+    const f = new File(['x'], 'IMG_L.JPG', {type: 'image/jpeg'});
+    rememberLocalUpload('key-l', f, {pending: true});
+    const holder = document.createElement('div');
+    holder.className = 'cyc-media-box';
+    const img = document.createElement('img');
+    img.className = 'cyc-still';
+    holder.append(img);
+    setTunnelSrc(img, pendingLocalSrc('key-l'), {w: 320, h: 320, fit: 'cover'});
+    await Promise.resolve();
+    document.body.append(holder);
+    await vi.waitFor(() => expect(img.src).toMatch(/preview$/));
+    expect(decoded).toEqual([f]);
+  });
+  test('a resumed pending photo pulses, then paints its local preview by itself when its file is back', async () => {
+    const img = box();
+    const holder = img.parentElement!;
+    setTunnelSrc(img, pendingLocalSrc('key-r'), {w: 320, h: 320, fit: 'cover'});
+    expect(holder.className).toMatch(/cyc-media-pulse/);
+    expect(img.getAttribute('src')).toBeNull();
+    expect(decoded).toHaveLength(0);
+    const f = new File(['x'], 'IMG_R.JPG', {type: 'image/jpeg'});
+    rememberLocalUpload('key-r', f, {pending: true});
+    await vi.waitFor(() => expect(img.src).toMatch(/preview$/));
+    expect(decoded).toEqual([f]);
+    expect(img.dataset.cycSrc).toBe(localUploadUrl('key-r'));
+    expect(holder.className).not.toMatch(/cyc-media-pulse/);
+    expect(__localUploadStats().waiting).toBe(0);
+  });
+  test('a pending photo whose file never comes stops pulsing; one repainted with another source is left alone', async () => {
+    const gone = box();
+    setTunnelSrc(gone, pendingLocalSrc('key-g'), {w: 320, h: 320, fit: 'cover'});
+    const repainted = box();
+    setTunnelSrc(repainted, pendingLocalSrc('key-d'), {w: 320, h: 320, fit: 'cover'});
+    repainted.dataset.cycSrc = 'blob:another';
+    abandonLocalUpload('key-g');
+    rememberLocalUpload('key-d', new File(['x'], 'IMG_D.JPG', {type: 'image/jpeg'}), {
+      pending: true
+    });
+    await vi.waitFor(() => expect(gone.parentElement!.className).not.toMatch(/cyc-media-pulse/));
+    for (let i = 0; i < 10; i++) await Promise.resolve(); // the waiters' turns have run
+    expect(gone.getAttribute('src')).toBeNull();
+    expect(repainted.getAttribute('src')).toBeNull();
+    expect(decoded).toHaveLength(0);
+    expect(__localUploadStats().waiting).toBe(0);
   });
   test('without a box the original is painted, as before', async () => {
     const img = box();

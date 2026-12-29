@@ -984,6 +984,7 @@ export {
   sendAttachments,
   cancelAttachmentSend,
   isLocalTransferKey,
+  restoreLocalPreview,
   wordsMarker,
   type AttachFile,
   type AttachSendOpts

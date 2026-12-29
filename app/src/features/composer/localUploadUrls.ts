@@ -19,6 +19,45 @@ const CACHE_MAX_BYTES = 64 * 1024 * 1024;
 type Entry = {objectUrl: string; bytes: number; refs: number; file: File; pending: boolean};
 
 const entries = new Map<string, Entry>();
+// Painters waiting for a pending id whose file is not at hand yet: after a
+// reload the pending album paints before its files are read back from the
+// vault. Each waiter resolves with the file once it is remembered, or with
+// undefined once the send lets go of the id without one (the file is gone, or
+// the send went): nothing waits forever.
+type Waiter = {promise: Promise<File | undefined>; resolve: (f?: File) => void};
+const waiting = new Map<string, Waiter>();
+
+function wake(id: string, file?: File) {
+  const w = waiting.get(id);
+  if (!w) return;
+  waiting.delete(id);
+  w.resolve(file);
+}
+
+// The src a painter is handed for a pending photo whose file is still being
+// read back: mediaBox.setTunnelSrc waits on it (whenLocalUpload) and paints the
+// file's preview the moment it is there, without the row being rebuilt.
+export const PENDING_LOCAL_SRC = 'cyc-pending-local:';
+export const pendingLocalSrc = (uploadId: string) => PENDING_LOCAL_SRC + uploadId;
+
+export function whenLocalUpload(uploadId: string): Promise<File | undefined> {
+  const e = entries.get(uploadId);
+  if (e) return Promise.resolve(e.file);
+  let w = waiting.get(uploadId);
+  if (!w) {
+    let resolve!: (f?: File) => void;
+    const promise = new Promise<File | undefined>((r) => (resolve = r));
+    w = {promise, resolve};
+    waiting.set(uploadId, w);
+  }
+  return w.promise;
+}
+
+// No file is coming for this id (its bytes are not in the vault, or its send
+// went): its waiting painters stop waiting.
+export function abandonLocalUpload(uploadId: string): void {
+  wake(uploadId);
+}
 // object URL -> its file, so a preview painter can read the picked bytes
 // directly (and keep them) instead of depending on the URL staying unrevoked.
 const fileOfUrl = new Map<string, File>();
@@ -54,6 +93,7 @@ export function rememberLocalUpload(
   entries.set(uploadId, {objectUrl, bytes: file.size, refs: 1, file, pending});
   fileOfUrl.set(objectUrl, file);
   if (!pending) totalBytes += file.size;
+  wake(uploadId, file);
 }
 
 // The engine's uploadId adopts the preview minted under the transfer key: the
@@ -75,7 +115,7 @@ export function aliasLocalUpload(fromId: string, toId: string): boolean {
 // an entry another id still holds becomes cache, counted and evictable.
 export function settleLocalUpload(transferKey: string): void {
   const e = entries.get(transferKey);
-  if (!e) return;
+  if (!e) return wake(transferKey);
   entries.delete(transferKey);
   if (e.pending && e.refs > 1) {
     e.pending = false;
@@ -102,8 +142,13 @@ export function localUploadFile(objectUrl: string): File | undefined {
 }
 
 // Tests only.
-export function __localUploadStats(): {entries: number; countedBytes: number; pending: number} {
+export function __localUploadStats(): {
+  entries: number;
+  countedBytes: number;
+  pending: number;
+  waiting: number;
+} {
   let pending = 0;
   for (const e of new Set(entries.values())) if (e.pending) pending++;
-  return {entries: entries.size, countedBytes: totalBytes, pending};
+  return {entries: entries.size, countedBytes: totalBytes, pending, waiting: waiting.size};
 }
