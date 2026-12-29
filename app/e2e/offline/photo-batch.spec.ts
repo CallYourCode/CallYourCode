@@ -378,3 +378,166 @@ test('photo batch: a slow picked photo holds no chip back', async ({page}) => {
     await eng.close();
   }
 });
+
+// Every tile of the newest album, as painted: a decoded picture, an <img> with
+// no source, one whose source failed (the broken glyph), or a failure card.
+const albumTiles = (page: Page) =>
+  page.evaluate(() => {
+    const ms = [...document.querySelectorAll('#cyc-thread-pane .cyc-message')].filter((m) =>
+      m.querySelector('.cyc-media-box')
+    );
+    const m = ms[ms.length - 1];
+    return [...(m?.querySelectorAll<HTMLElement>('.cyc-media-box') ?? [])].map((b) => {
+      const i = b.querySelector<HTMLImageElement>('img.cyc-still');
+      const src = i?.getAttribute('src') ?? '';
+      return {
+        decoded: !!i && !!src && i.complete && i.naturalWidth > 0,
+        empty: !src,
+        broken: !!i && !!src && i.complete && i.naturalWidth === 0,
+        card: !!b.querySelector('.cyc-media-gone, .cyc-media-tap')
+      };
+    });
+  });
+
+// The send-files intent rows on this device's disk.
+const sendRowsOnDisk = (page: Page) =>
+  page.evaluate(
+    () =>
+      new Promise<number>((done) => {
+        const rq = indexedDB.open('cyc-clips');
+        rq.onsuccess = () => {
+          const db = rq.result;
+          const g = db.transaction('intents', 'readonly').objectStore('intents').getAll();
+          g.onsuccess = () => {
+            done((g.result as {kind?: string}[]).filter((r) => r.kind === 'send-files').length);
+            db.close();
+          };
+        };
+      })
+  );
+
+// The composition rows on this device's disk, blocks per row.
+const compositionRows = (page: Page) =>
+  page.evaluate(
+    () =>
+      new Promise<number[]>((done) => {
+        const rq = indexedDB.open('cyc-clips');
+        rq.onsuccess = () => {
+          const db = rq.result;
+          const g = db.transaction('compositions', 'readonly').objectStore('compositions').getAll();
+          g.onsuccess = () => {
+            done((g.result as {blocks?: unknown[]}[]).map((r) => r.blocks?.length ?? 0));
+            db.close();
+          };
+        };
+      })
+  );
+
+// A reload while a send's files are still moving: the album comes back from the
+// intent, its photos read back from the vault. A reused row is never repainted
+// by later renders, so the album stayed blank (Chromium: the broken glyph on
+// every tile) until delivery (verifier B1, 53 x 12 MP). Here the engine holds
+// every chunk, so delivery cannot repaint anything: the tiles must paint from
+// the vault by themselves.
+test('photo batch: a pending album resumed after a reload paints from the vault while its upload is held', async ({
+  page
+}) => {
+  test.setTimeout(90_000);
+  const eng = await startTransferEngine({echoUtterances: true, putDelayMs: 600_000});
+  try {
+    await bootPinned(page, eng.port, {size: PHONE});
+    await openChat(page);
+    const photos = await makePhotos(page);
+    await page
+      .locator('#cyc-thread-pane .cyc-composer input[type=file][accept="image/*"]')
+      .setInputFiles(photos.map((p) => ({name: p.name, mimeType: 'image/jpeg', buffer: p.buffer})));
+    await expect(page.locator('#cyc-thread-pane .cyc-attach-chip')).toHaveCount(N, {
+      timeout: 20_000
+    });
+    await page.locator('#cyc-thread-pane .cyc-send-btn').click();
+    // the send's intent row is on disk
+    await expect.poll(() => sendRowsOnDisk(page), {timeout: 30_000}).toBe(1);
+    await page.reload();
+    await page.waitForSelector('.cyc-session-entry', {timeout: 20_000});
+    await openChat(page);
+    await expect
+      .poll(
+        async () => {
+          const t = await albumTiles(page);
+          return t.length === N && t.every((x) => x.decoded)
+            ? 'painted'
+            : JSON.stringify(t.filter((x) => !x.decoded).slice(0, 2));
+        },
+        {timeout: 30_000}
+      )
+      .toBe('painted');
+    expect(eng.finishes(), 'nothing was delivered: the upload is held').toBe(0);
+    expect(eng.utterances().filter((u) => (u.uploads?.length ?? 0) > 0)).toHaveLength(0);
+    const tiles = await albumTiles(page);
+    expect(tiles.filter((x) => x.empty || x.broken || x.card)).toEqual([]);
+    expect(
+      eng.uploadGets().filter((id) => !id.startsWith('srv-up-')),
+      'transfer keys asked of the engine'
+    ).toEqual([]);
+  } finally {
+    await eng.close();
+  }
+});
+
+// A send cancelled while its files are still being parked never reaches disk
+// as a send; the composition row kept its photos for a reload until then. The
+// cancel must take them out of the row, and photos picked and removed by hand
+// later must stay removed. A count of owed sends that only a landing cleared
+// stayed up after the cancel, so both came back after a reload (verifier B2).
+test('photo batch: a send cancelled while parking, then photos picked and removed, leave an empty box after a reload', async ({
+  page
+}) => {
+  test.setTimeout(90_000);
+  const eng = await startTransferEngine({echoUtterances: true});
+  try {
+    // Every read of a picked file's bytes waits 4 s while `slow` is on: the
+    // files are still being parked and hashed when the cancel comes.
+    await page.addInitScript(() => {
+      const w = window as unknown as {__slow: boolean};
+      w.__slow = false;
+      const ab = Blob.prototype.arrayBuffer;
+      Blob.prototype.arrayBuffer = function () {
+        if (!w.__slow) return ab.call(this);
+        return new Promise<void>((r) => setTimeout(r, 4000)).then(() => ab.call(this));
+      };
+    });
+    await bootPinned(page, eng.port, {size: PHONE});
+    await openChat(page);
+    const photos = (await makePhotos(page)).slice(0, 8);
+    const pick = (ps: typeof photos) =>
+      page
+        .locator('#cyc-thread-pane .cyc-composer input[type=file][accept="image/*"]')
+        .setInputFiles(ps.map((p) => ({name: p.name, mimeType: 'image/jpeg', buffer: p.buffer})));
+    const chips = page.locator('#cyc-thread-pane .cyc-attach-chip');
+    await pick(photos);
+    await expect(chips).toHaveCount(8);
+    await expect.poll(() => compositionRows(page), {timeout: 15_000}).toEqual([8]);
+    await page.evaluate(() => ((window as unknown as {__slow: boolean}).__slow = true));
+    await page.locator('#cyc-thread-pane .cyc-send-btn').click();
+    await page.locator('#cyc-thread-pane .cyc-send-cancel').last().click();
+    expect(await sendRowsOnDisk(page), 'cancelled before its intent row landed').toBe(0);
+    await expect(page.locator('#cyc-thread-pane .cyc-message .cyc-media-box')).toHaveCount(0);
+    await expect.poll(() => compositionRows(page), {timeout: 15_000}).toEqual([]);
+    await page.evaluate(() => ((window as unknown as {__slow: boolean}).__slow = false));
+
+    await pick(photos.slice(0, 3));
+    await expect(chips).toHaveCount(3);
+    await expect.poll(() => compositionRows(page), {timeout: 15_000}).toEqual([3]);
+    while ((await chips.count()) > 0) await chips.first().locator('.cyc-attach-remove').click();
+    await expect.poll(() => compositionRows(page), {timeout: 15_000}).toEqual([]);
+
+    await page.reload();
+    await page.waitForSelector('.cyc-session-entry', {timeout: 20_000});
+    await openChat(page);
+    expect(await compositionRows(page)).toEqual([]);
+    await expect(chips).toHaveCount(0);
+    expect(eng.utterances().filter((u) => (u.uploads?.length ?? 0) > 0)).toHaveLength(0);
+  } finally {
+    await eng.close();
+  }
+});
