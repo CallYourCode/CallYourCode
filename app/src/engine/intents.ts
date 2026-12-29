@@ -259,7 +259,19 @@ async function onNotice(n: Notice): Promise<void> {
 // row supersedes on disk (the box's composition it was sent from) goes as the
 // row lands, in one commit, so a tab killed at any point holds one or the
 // other, never both and never neither.
-export type Alongside = {stores: string[]; run: (tx: IDBTransaction) => void};
+// The queue also says how that write ends, once, so the writer of `run` owns
+// its cleanup on every path: claim (the queue holds the row), then landed (its
+// transaction committed), aborted (it failed: nothing it wrote is on disk), or
+// dropped (it will never be written: the row went, or its gate failed, while
+// it waited).
+export type Alongside = {
+  stores: string[];
+  run: (tx: IDBTransaction) => void;
+  claim?: () => void;
+  landed?: () => void;
+  aborted?: () => void;
+  dropped?: () => void;
+};
 
 // The row goes to disk after `after` settles: a send's row is written only
 // once the bytes it names are on disk, so a row on disk is always a row that
@@ -275,6 +287,10 @@ const gated = new Map<string, Promise<boolean>>();
 // The one save queued behind a gated first write: it writes the row as it is
 // then, so every later save while the gate holds is that same write.
 const behindGate = new Map<string, Promise<boolean>>();
+// The alongside of a row whose gated first write has not run: a row removed in
+// that wait (a cancel while the files are parking) is never written, and its
+// alongside hears so at the removal, not when the gate later opens.
+const gatedAlongside = new Map<string, Alongside>();
 
 function save(i: Intent, after?: Promise<unknown>, alongside?: Alongside): Promise<boolean> {
   const first = gated.get(i.id);
@@ -295,20 +311,29 @@ function save(i: Intent, after?: Promise<unknown>, alongside?: Alongside): Promi
       alongside?.run(tx);
       return s.put(i);
     }).then((r) => {
+      if (r !== null) alongside?.landed?.();
+      else alongside?.aborted?.();
       announce({t: 'row', id: i.id, engineKey: i.engineKey});
       return r !== null;
     });
+  // Heard once: a removal already told it (remove()).
+  const skipped = () => {
+    if (alongside && gatedAlongside.get(i.id) === alongside) {
+      gatedAlongside.delete(i.id);
+      alongside.dropped?.();
+    }
+    return false;
+  };
   const p = after
-    ? after.then(
-        () => (live.get(i.id) === i ? write() : false),
-        () => false
-      )
+    ? after.then(() => (live.get(i.id) === i ? write() : skipped()), skipped)
     : write();
   writes.set(i.id, p);
   if (after) {
     gated.set(i.id, p);
+    if (alongside) gatedAlongside.set(i.id, alongside);
     void p.finally(() => {
       if (gated.get(i.id) === p) gated.delete(i.id);
+      if (gatedAlongside.get(i.id) === alongside) gatedAlongside.delete(i.id);
     });
   }
   return p;
@@ -484,6 +509,7 @@ export function put(
     seqOf.set(row.id, order++);
     trim(row.engineKey);
   }
+  opts.alongside?.claim?.();
   save(row, opts.after, opts.alongside);
   changed(row.engineKey);
   return row;
@@ -556,6 +582,9 @@ export function remove(id: string): boolean {
   // Tombstone the id before the async erase: a reload or a remote re-announce
   // that reads the store before the delete commits must not resurrect it.
   reapedIds.add(id);
+  const along = gatedAlongside.get(id);
+  gatedAlongside.delete(id);
+  along?.dropped?.();
   erase(id, row?.engineKey ?? '');
   if (!row) return false;
   live.delete(id);
@@ -661,6 +690,7 @@ export function __resetForTest(): void {
   writes.clear();
   gated.clear();
   behindGate.clear();
+  gatedAlongside.clear();
   changeSubs.clear();
   remoteSubs.clear();
   reapedIds.clear();

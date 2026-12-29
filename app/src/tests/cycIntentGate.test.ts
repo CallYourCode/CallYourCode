@@ -1,10 +1,19 @@
 import {beforeEach, describe, expect, test, vi} from 'vitest';
-const {disk} = vi.hoisted(() => ({disk: [] as {id: string; state: string; attempts: number}[]}));
+const {disk, fail} = vi.hoisted(() => ({
+  disk: [] as {id: string; state: string; attempts: number}[],
+  fail: {next: false}
+}));
 // The intents store on "disk": every put is recorded as it lands.
 vi.mock('@/shared/browser', async (orig) => ({
   ...(await orig<typeof import('../shared/browser')>()),
   transactionOn: (_store: string | string[], _mode: string, run: (s: any, tx: any) => unknown) =>
     Promise.resolve().then(() => {
+      // a transaction that aborts: whatever run wrote is rolled back
+      if (fail.next) {
+        fail.next = false;
+        run({put: () => ({}), delete: () => ({})}, {objectStore: () => ({delete: () => ({})})});
+        return null;
+      }
       run(
         {
           put: (v: any) => disk.push({id: v.id, state: v.state, attempts: v.attempts}),
@@ -93,5 +102,46 @@ describe('a gated intent row', () => {
     open(true);
     await flush();
     expect(disk.filter((d) => d.id === 'cid-3')).toEqual([]);
+  });
+
+  test('the alongside hears how its write ends: claim, then landed, aborted or dropped', async () => {
+    const heard: string[] = [];
+    const along = (tag: string) => ({
+      stores: [] as string[],
+      run: () => heard.push(`${tag}:run`),
+      claim: () => heard.push(`${tag}:claim`),
+      landed: () => heard.push(`${tag}:landed`),
+      aborted: () => heard.push(`${tag}:aborted`),
+      dropped: () => heard.push(`${tag}:dropped`)
+    });
+    const row = (id: string) => ({
+      id,
+      engineKey: 'ws://e/ws',
+      sessionId: 'ws://e/ws|p',
+      kind: 'send-files' as const,
+      payload: {}
+    });
+    let open!: (v: boolean) => void;
+    intents.put(row('a'), {after: new Promise<boolean>((r) => (open = r)), alongside: along('a')});
+    expect(heard).toEqual(['a:claim']);
+    open(true);
+    await flush();
+    expect(heard).toEqual(['a:claim', 'a:run', 'a:landed']);
+
+    heard.length = 0;
+    let openB!: (v: boolean) => void;
+    intents.put(row('b'), {after: new Promise<boolean>((r) => (openB = r)), alongside: along('b')});
+    intents.remove('b'); // cancelled while its files were still parking
+    // told at the cancel, not when the parking ends
+    expect(heard).toEqual(['b:claim', 'b:dropped']);
+    openB(true);
+    await flush();
+    expect(heard, 'once').toEqual(['b:claim', 'b:dropped']);
+
+    heard.length = 0;
+    fail.next = true;
+    intents.put(row('c'), {alongside: along('c')});
+    await flush();
+    expect(heard).toEqual(['c:claim', 'c:run', 'c:aborted']);
   });
 });

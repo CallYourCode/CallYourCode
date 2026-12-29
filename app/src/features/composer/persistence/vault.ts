@@ -67,9 +67,11 @@ export function get(sessionId: string): Promise<StoredComposition | null> {
   return store.get(sessionId);
 }
 
+// `saved` hears whether the row reached disk.
 export async function save(
   sessionId: string,
-  blocks: StoredBlock[]
+  blocks: StoredBlock[],
+  saved?: (ok: boolean) => void
 ): Promise<StoredComposition | null> {
   const previous = await get(sessionId);
   const bytes = blocks.reduce((n, b) => n + (b.kind === 'attach' ? b.file.size : 0), 0);
@@ -86,6 +88,7 @@ export async function save(
           'could not clone): this composition exists only in this page and a ' +
           'reload will lose it'
       });
+      saved?.(false);
       return previous;
     }
     cyclog('composition.vault.saved', {
@@ -94,9 +97,11 @@ export async function save(
       blocks: blocks.map((b) => b.kind),
       why: "what is in this chat's box is on this device's disk now; a reload cannot lose it"
     });
+    saved?.(true);
     return previous;
   } catch (e) {
     cyclog('composition.vault.save-threw', {session: sessionId, err: e});
+    saved?.(false);
     return previous;
   }
 }
