@@ -1,5 +1,7 @@
 import {test, expect, type Page} from '@playwright/test';
 import {createHash} from 'node:crypto';
+import {mkdirSync, writeFileSync} from 'node:fs';
+import {dirname} from 'node:path';
 import {bootPinned} from './rig';
 import {startTransferEngine, CHAT} from './transferEngine';
 
@@ -234,6 +236,144 @@ test('photo batch: 31 photos load once each, preview small, decode one at a time
         )
       )
       .toBe(photos[0].w);
+  } finally {
+    await eng.close();
+  }
+});
+
+const openChat = async (page: Page) => {
+  await page.$$eval(
+    '.cyc-session-entry',
+    (els, chat) => {
+      (els.find((e) => (e.textContent ?? '').includes(chat)) as HTMLElement).click();
+    },
+    CHAT
+  );
+  await page.waitForSelector('#cyc-thread-pane .cyc-composer');
+};
+
+// A batch over the local photo cache's 64 MB, watched through the whole
+// pending interval (Send to delivery). With the cache evicting a send's own
+// first photos, their tiles fell back to the engine URL of a transfer key the
+// engine never had and showed "Image no longer on disk" until delivery (31 x
+// 12 MP: tiles 0-4 for 10 s; 53: 26 tiles for 21 s; scratchpad/photo-batch/
+// handoff). Here each photo carries 2.3 MB of trailing bytes after its JPEG
+// end marker (decoders ignore them, the upload and sha256 do not), so the
+// batch is 31 x ~2.4 MB without 12 MP decodes.
+test('photo batch: a pending album over 64 MB paints every photo from its local file, never the engine', async ({
+  page
+}) => {
+  test.setTimeout(90_000);
+  const eng = await startTransferEngine({echoUtterances: true});
+  try {
+    await bootPinned(page, eng.port, {size: PHONE});
+    await openChat(page);
+    const pad = Buffer.alloc(Math.round(2.3 * 1024 * 1024), 0x5a);
+    const photos = (await makePhotos(page)).map((p) => ({
+      ...p,
+      buffer: Buffer.concat([p.buffer, pad])
+    }));
+    const total = photos.reduce((n, p) => n + p.buffer.length, 0);
+    expect(total, 'the batch is over the 64 MB local cache').toBeGreaterThan(64 * 1024 * 1024);
+    // Over Playwright's 50 MB in-memory limit: handed over as files on disk.
+    const paths = photos.map((p) => {
+      const at = test.info().outputPath(p.name);
+      mkdirSync(dirname(at), {recursive: true});
+      writeFileSync(at, p.buffer);
+      return at;
+    });
+    await page
+      .locator('#cyc-thread-pane .cyc-composer input[type=file][accept="image/*"]')
+      .setInputFiles(paths);
+    await expect(page.locator('#cyc-thread-pane .cyc-attach-chip')).toHaveCount(N, {
+      timeout: 20_000
+    });
+    await page.locator('#cyc-thread-pane .cyc-send-btn').click();
+    let samples = 0;
+    let worst = 0;
+    const delivered = () =>
+      (eng.utterances().find((u) => (u.uploads?.length ?? 0) > 0)?.uploads?.length ?? 0) === N;
+    const until = Date.now() + 60_000;
+    while (!delivered() && Date.now() < until) {
+      const bad = await page.$$eval(
+        '#cyc-thread-pane .cyc-message .cyc-media-box',
+        (boxes) => boxes.filter((b) => b.querySelector('.cyc-media-gone')).length
+      );
+      samples++;
+      worst = Math.max(worst, bad);
+      await page.waitForTimeout(100);
+    }
+    expect(delivered(), 'all 31 delivered').toBe(true);
+    expect(samples, 'the pending album was watched').toBeGreaterThan(5);
+    expect(worst, '"Image no longer on disk" tiles while the album was pending').toBe(0);
+    expect(
+      eng.uploadGets().filter((id) => !id.startsWith('srv-up-')),
+      'transfer keys asked of the engine as uploads'
+    ).toEqual([]);
+    const sent = eng.utterances().find((u) => (u.uploads?.length ?? 0) > 0)!.uploads as unknown as {
+      uploadId: string;
+      name: string;
+    }[];
+    expect(sent.map((u) => [u.name, eng.finishedShaOf(u.uploadId)])).toEqual(
+      photos.map((p) => [p.name, createHash('sha256').update(p.buffer).digest('hex')])
+    );
+    const tile = '#cyc-thread-pane .cyc-message img.cyc-still';
+    await expect
+      .poll(async () => (await sizes(page, tile)).filter((s) => s.ok).length, {timeout: 30_000})
+      .toBe(N);
+    expect(await page.locator('#cyc-thread-pane .cyc-media-gone').count()).toBe(0);
+  } finally {
+    await eng.close();
+  }
+});
+
+// The picker hands over a batch whose third photo reads slowly (an asset the
+// phone is still fetching, say). Read before staging, that one photo held the
+// whole batch out of the box (one at a time: the sum of every read; together:
+// the slowest). Every chip is up at once now, in pick order, and the stall is
+// logged; the slow read holds nothing.
+test('photo batch: a slow picked photo holds no chip back', async ({page}) => {
+  test.setTimeout(60_000);
+  const eng = await startTransferEngine({echoUtterances: true});
+  try {
+    await page.addInitScript(() => {
+      const slow = new WeakSet<Blob>();
+      const isSlow = (b: Blob) => (b instanceof File && b.name === 'IMG_4102.JPG') || slow.has(b);
+      const slice = Blob.prototype.slice;
+      Blob.prototype.slice = function (...a: Parameters<Blob['slice']>) {
+        const out = slice.apply(this, a);
+        if (isSlow(this)) slow.add(out);
+        return out;
+      };
+      const ab = Blob.prototype.arrayBuffer;
+      Blob.prototype.arrayBuffer = function () {
+        if (!isSlow(this)) return ab.call(this);
+        return new Promise<void>((r) => setTimeout(r, 20_000)).then(() => ab.call(this));
+      };
+    });
+    await bootPinned(page, eng.port, {size: PHONE});
+    await openChat(page);
+    const lines: string[] = [];
+    page.on('console', (m) => {
+      if (/ app attach\./.test(m.text())) lines.push(m.text());
+    });
+    const photos = (await makePhotos(page)).slice(0, 8);
+    const t0 = Date.now();
+    await page
+      .locator('#cyc-thread-pane .cyc-composer input[type=file][accept="image/*"]')
+      .setInputFiles(photos.map((p) => ({name: p.name, mimeType: 'image/jpeg', buffer: p.buffer})));
+    const chips = page.locator('#cyc-thread-pane .cyc-attach-chip');
+    await expect(chips).toHaveCount(8, {timeout: 3_000});
+    expect(Date.now() - t0, 'chips up while the slow read is still out').toBeLessThan(5_000);
+    expect(await chips.locator('.cyc-attach-name').allTextContents()).toEqual(
+      photos.map((p) => p.name)
+    );
+    await expect
+      .poll(() => lines.some((l) => / attach\.probe-slow .*at=2 of=8/.test(l)), {timeout: 8_000})
+      .toBe(true);
+    expect(lines.some((l) => / attach\.picker-change .*files=8/.test(l))).toBe(true);
+    expect(lines.some((l) => / attach\.staged .*files=8/.test(l))).toBe(true);
+    expect(lines.join('\n')).not.toContain('IMG_41');
   } finally {
     await eng.close();
   }
