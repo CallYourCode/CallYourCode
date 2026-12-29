@@ -15,6 +15,7 @@ export function singlePhotoNeed(cssWidth: number): Need {
   return {w: Math.ceil(cssWidth * dpr()), h: Math.ceil(vh * 0.7 * dpr()), fit: 'contain'};
 }
 import {localUploadFile} from '@/features/composer/localUploadUrls';
+import {cyclog} from '@/shared/logging';
 
 export {MEDIA_RETRY_WINDOW_MS, MEDIA_WIRE_WAIT_MS} from './resolveImage';
 
@@ -192,6 +193,16 @@ export function setTunnelSrc(img: HTMLImageElement, url: string, need?: Need): v
     box.append(buildTapCard(() => setTunnelSrc(img, url)));
   };
 
+  const cannotShow = () => {
+    loading(false);
+    const box = holder();
+    if (!box || box.querySelector('.cyc-media-gone')) return;
+    img.classList.add('cyc-off');
+    box.style.aspectRatio = 'auto';
+    box.classList.remove('cyc-media-unknown');
+    box.append(buildMediaFailCard('undecodable'));
+  };
+
   const original = () => {
     if (!isEngineUrl(url)) return apply(url, false);
 
@@ -226,9 +237,18 @@ export function setTunnelSrc(img: HTMLImageElement, url: string, need?: Need): v
         if (err.reason === 'gone') return giveUp();
         return stall();
       }
-      // Bytes this browser could not decode into a preview: its own <img>
-      // attempt shows them or raises the existing failure card.
-      original();
+      // Bytes of a scalable type this browser could not make a preview of. The
+      // original is NOT painted in its place: painted, it costs its full decode
+      // for as long as it shows (48 MB per 12 MP photo), and an album of such
+      // failures is the unbounded case previews exist to prevent. The tile
+      // says it cannot be shown; a tap still opens the original in the viewer.
+      cyclog('media.preview-failed', {
+        local: !!local,
+        type: local?.type ?? '',
+        bytes: local?.size ?? null,
+        err: err instanceof Error ? err.name : typeof err
+      });
+      cannotShow();
     }
   );
 }

@@ -983,6 +983,7 @@ export {
 export {
   sendAttachments,
   cancelAttachmentSend,
+  isLocalTransferKey,
   wordsMarker,
   type AttachFile,
   type AttachSendOpts

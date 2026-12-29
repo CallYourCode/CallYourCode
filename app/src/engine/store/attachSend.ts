@@ -6,7 +6,13 @@ import * as clipVault from '../../audio/clipVault';
 import * as transfers from '../transfers/worker';
 import type {TransferRow} from '../transfers/rows';
 import {cyclog} from '@/shared/logging';
-import {aliasLocalUpload, rememberLocalUpload} from '@/features/composer/localUploadUrls';
+import {
+  aliasLocalUpload,
+  localUploadFile,
+  localUploadUrl,
+  rememberLocalUpload,
+  settleLocalUpload
+} from '@/features/composer/localUploadUrls';
 import {heicToJpegForUpload, isHeic} from '@/features/media/heic';
 import type {CycReplyTo} from '../../types';
 import type {CycUpload} from '../contract';
@@ -70,6 +76,32 @@ export type AttachSendOpts = {
 
 // Local files for previews, by transfer key. Rebuilt from the vault on resume.
 const previews = new Map<string, File>();
+
+// The pending bubble paints a send's photos from their local files, under the
+// transfer key, until the engine has them: the key's local URL is held for as
+// long as this send holds the file (localUploadUrls: a pending entry, never
+// evicted), and goes when the send lets go of it.
+function holdPreview(key: string, file: File, image: boolean): void {
+  previews.set(key, file);
+  if (!image) return;
+  const url = localUploadUrl(key);
+  if (url && localUploadFile(url) === file) return;
+  // A HEIC replaced by its JPEG: the key now shows the JPEG.
+  settleLocalUpload(key);
+  rememberLocalUpload(key, file, {pending: true});
+}
+function dropPreview(key: string): void {
+  previews.delete(key);
+  settleLocalUpload(key);
+}
+
+// An upload id the engine has never seen: the transfer key of a send whose
+// file is still local (held, being parked, or moving). Its picture is painted
+// from the local file or not at all, never fetched from the engine, which
+// answers 404 for a key it never had (the "no longer on disk" card).
+export function isLocalTransferKey(id: string): boolean {
+  return previews.has(id) || transfers.isEnqueuing(id) || !!transfers.rowOf(id);
+}
 
 // Re-run the HEIC->JPEG conversion for a send whose decode failed at the
 // chokepoint (no intent was written, so the drain has nothing to owe). Keyed
@@ -149,8 +181,7 @@ export function sendAttachments(sessionId: string, opts: AttachSendOpts): string
       wireAt: f.wireAt,
       wireTextLen: f.wireTextLen
     };
-    previews.set(f.key, f.file);
-    if (isImage(f.mime)) rememberLocalUpload(f.key, f.file);
+    holdPreview(f.key, f.file, isImage(f.mime));
   }
   const keys = opts.files.map((f) => f.key);
 
@@ -257,8 +288,7 @@ export function sendAttachments(sessionId: string, opts: AttachSendOpts): string
           mt.size = jpeg.size;
           mt.image = isImage(jpeg.type);
         }
-        previews.set(f.key, jpeg);
-        if (isImage(jpeg.type)) rememberLocalUpload(f.key, jpeg);
+        holdPreview(f.key, jpeg, isImage(jpeg.type));
       }
     } catch (e) {
       failAttach(intentPayload, e instanceof Error ? e.message : 'HEIC conversion failed');
@@ -324,7 +354,7 @@ export function cancelAttachmentSend(sessionId: string, localId: string): boolea
   // and wireFromRows swapped the payload to the wire form): too late.
   if (!intent || !keys.length) return false;
   discardSend(cid);
-  for (const k of keys) previews.delete(k);
+  for (const k of keys) dropPreview(k);
   const i = s.messages.indexOf(m);
   if (i >= 0) s.messages.splice(i, 1);
   notifyNow();
@@ -406,7 +436,7 @@ function wireFromRows(payload: SendPayload, rows: TransferRow[]): SendPayload | 
     const f = previews.get(k);
     const id = idOf.get(k);
     if (id && meta[k]?.image && !aliasLocalUpload(k, id) && f) rememberLocalUpload(id, f);
-    previews.delete(k);
+    dropPreview(k);
   }
 
   const m = findByCid(payload.sessionId, payload.cid);
@@ -518,8 +548,9 @@ drain.registerExecutor('send-files', async (intent: Intent): Promise<DrainOutcom
         if (!intents.get(intent.id)) return 'waiting';
         if (rec) {
           const file = new File([rec.blob], mt.name, {type: rec.mime});
-          previews.set(k, file);
-          rememberLocalUpload(k, file);
+          holdPreview(k, file, true);
+          // The bubble painted before this read had nothing local to show.
+          notifyNow();
         }
       }
       continue;
@@ -550,8 +581,7 @@ drain.registerExecutor('send-files', async (intent: Intent): Promise<DrainOutcom
       continue;
     }
     const file = new File([rec.blob], mt?.name ?? 'file', {type: rec.mime});
-    previews.set(k, file);
-    if (mt?.image) rememberLocalUpload(k, file);
+    holdPreview(k, file, !!mt?.image);
     transfers.enqueue(file, {
       key: k,
       sessionId: payload.sessionId,
@@ -586,6 +616,6 @@ drain.registerExecutor('send-files', async (intent: Intent): Promise<DrainOutcom
 
 // Test seam.
 export function __resetForTest(): void {
-  previews.clear();
+  for (const k of [...previews.keys()]) dropPreview(k);
   heicRetries.clear();
 }

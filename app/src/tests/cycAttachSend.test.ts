@@ -35,7 +35,9 @@ vi.mock('@/features/composer/localUploadUrls', () => ({
     shared.previews.push(toId);
     return true;
   },
-  localUploadUrl: (): undefined => undefined
+  localUploadUrl: (): undefined => undefined,
+  localUploadFile: (): undefined => undefined,
+  settleLocalUpload: (): void => {}
 }));
 
 // An in-memory worker: enqueue writes a queued row; tests flip rows and fire
@@ -99,7 +101,12 @@ import type {SendPayload} from '../engine/intents';
 import * as drain from '../engine/sync/drain';
 import * as sync from '../engine/sync';
 import {conns, renderSubs, sessions, type Conn} from '../engine/store/registry';
-import {sendAttachments, wordsMarker, __resetForTest} from '../engine/store/attachSend';
+import {
+  isLocalTransferKey,
+  sendAttachments,
+  wordsMarker,
+  __resetForTest
+} from '../engine/store/attachSend';
 import {
   discardSend,
   hydrateSends,
@@ -280,6 +287,18 @@ describe('attachments over the transfer queue', () => {
       ownerCid: m.cid
     });
     expect(planted.sent).toHaveLength(0);
+  });
+
+  test('a pending upload id is a local transfer key, never an engine id', async () => {
+    const {id} = sendTwo();
+    await flush();
+    const m = s.messages.find((x) => x.id === id) as CycEngineMessage;
+    expect(m.uploads?.map((u) => isLocalTransferKey(u.uploadId))).toEqual([true, true]);
+    finish('k-a', 'up-A');
+    finish('k-b', 'up-B');
+    await flush();
+    expect(m.uploads?.map((u) => u.uploadId)).toEqual(['up-A', 'up-B']);
+    expect(m.uploads?.map((u) => isLocalTransferKey(u.uploadId))).toEqual([false, false]);
   });
 
   test('all rows done: exactly one wire with N uploadIds, markers and words by id', async () => {

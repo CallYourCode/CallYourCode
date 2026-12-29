@@ -33,7 +33,9 @@ vi.mock('../audio/clipVault', () => ({
 vi.mock('@/features/composer/localUploadUrls', () => ({
   rememberLocalUpload: vi.fn(),
   aliasLocalUpload: vi.fn(() => true),
-  localUploadUrl: (): undefined => undefined
+  localUploadUrl: (): undefined => undefined,
+  localUploadFile: (): undefined => undefined,
+  settleLocalUpload: vi.fn()
 }));
 
 // An in-memory worker with the REAL cancel/reclaim contract: enqueue writes a

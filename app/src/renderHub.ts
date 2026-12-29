@@ -701,6 +701,13 @@ export function createRenderHub(deps: RenderHubDeps) {
       });
       lastRepaint = snap;
 
+      // An upload's picture: the local file while it is at hand; the engine's
+      // copy only for an id the engine has. A send still moving has transfer
+      // keys for ids, which the engine never had: no engine URL is made for
+      // one (its 404 painted "Image no longer on disk" over a pending album).
+      const uploadSrc = (uploadId: string) =>
+        localUploadUrl(uploadId) ??
+        (engine.isLocalTransferKey(uploadId) ? '' : engine.uploadUrl(s.id, uploadId));
       cs.bracketMessageRender(s.id, () => {
         renderMessages(
           cs.messageListInner,
@@ -711,10 +718,7 @@ export function createRenderHub(deps: RenderHubDeps) {
           media.onOpenFileCard,
           shownEvents,
 
-          (m) =>
-            m.upload
-              ? (localUploadUrl(m.upload.uploadId) ?? engine.uploadUrl(s.id, m.upload.uploadId))
-              : '',
+          (m) => (m.upload ? uploadSrc(m.upload.uploadId) : ''),
 
           (u) => {
             if (u.image) {
@@ -727,14 +731,14 @@ export function createRenderHub(deps: RenderHubDeps) {
               });
               return;
             }
-            const url = localUploadUrl(u.uploadId) ?? engine.uploadUrl(s.id, u.uploadId);
-            media.openDocAttachment(u.name, url, u.mime);
+            const url = uploadSrc(u.uploadId);
+            if (url) media.openDocAttachment(u.name, url, u.mime);
           },
           (m) => (m.file ? engine.docUrl(s.id, m.file.docId) + '/raw' : ''),
 
           cs.renderEarlier,
 
-          (_m, u) => localUploadUrl(u.uploadId) ?? engine.uploadUrl(s.id, u.uploadId)
+          (_m, u) => uploadSrc(u.uploadId)
         );
       });
 

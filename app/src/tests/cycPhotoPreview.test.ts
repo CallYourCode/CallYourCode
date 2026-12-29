@@ -204,6 +204,22 @@ describe('chat photos', () => {
     expect(holder.className).not.toMatch(/cyc-media-pulse/);
     expect(holder.style.backgroundColor).toBe('');
   });
+  test('a photo whose preview cannot be made says so; its original is never painted in its place', async () => {
+    (globalThis as any).createImageBitmap = vi.fn(async () => {
+      throw new DOMException('cannot decode', 'InvalidStateError');
+    });
+    const f = new File(['x'], 'IMG_9.JPG', {type: 'image/jpeg'});
+    rememberLocalUpload('key-9', f, {pending: true});
+    const original = localUploadUrl('key-9')!;
+    const img = box();
+    setTunnelSrc(img, original, {w: 320, h: 320, fit: 'cover'});
+    await vi.waitFor(() =>
+      expect(img.parentElement!.querySelector('.cyc-media-gone-undecodable')).toBeTruthy()
+    );
+    expect(img.getAttribute('src')).toBeNull();
+    expect(img.classList.contains('cyc-off')).toBe(true);
+    expect(img.parentElement!.textContent).toContain("This image can't be shown here");
+  });
   test('without a box the original is painted, as before', async () => {
     const img = box();
     setTunnelSrc(img, 'http://127.0.0.1:1/upload/y');

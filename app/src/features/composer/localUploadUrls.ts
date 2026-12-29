@@ -3,7 +3,20 @@ const CACHE_MAX_BYTES = 64 * 1024 * 1024;
 // One minted object URL, possibly reachable under several ids (the transfer
 // key it was staged under, and the engine uploadId that adopts it). The URL is
 // revoked, and its bytes uncounted, only when the last id holding it goes.
-type Entry = {objectUrl: string; bytes: number; refs: number; file: File};
+//
+// Two kinds of entry. A PENDING one is the local face of a send still moving
+// its files: the engine has never had those bytes, so this URL is the only
+// place the bubble can paint them from, and the send itself holds the File
+// until it is on the engine (attachSend's previews). It is not cache: it is
+// never evicted or counted, and it goes when the send lets go of the file
+// (settled onto its uploadId, or cancelled). Evicting it painted "Image no
+// longer on disk" over every photo past the first 64 MB of a pending album,
+// because the fallback was the engine URL of a transfer key the engine never
+// had (31 x 12 MP: tiles 0-4 for 10 s; 53: 26 tiles for 21 s;
+// scratchpad/photo-batch/handoff). A SETTLED entry is a cache of bytes the
+// engine has: bounded to CACHE_MAX_BYTES, oldest first, and a miss falls back
+// to the engine URL, which answers.
+type Entry = {objectUrl: string; bytes: number; refs: number; file: File; pending: boolean};
 
 const entries = new Map<string, Entry>();
 // object URL -> its file, so a preview painter can read the picked bytes
@@ -14,33 +27,40 @@ let totalBytes = 0;
 function release(e: Entry) {
   e.refs--;
   if (e.refs > 0) return;
-  totalBytes -= e.bytes;
+  if (!e.pending) totalBytes -= e.bytes;
   fileOfUrl.delete(e.objectUrl);
   URL.revokeObjectURL(e.objectUrl);
 }
 
 function evictUntilFits(incoming: number) {
-  while (totalBytes + incoming > CACHE_MAX_BYTES && entries.size) {
-    const [oldKey, old] = entries.entries().next().value as [string, Entry];
+  for (const [oldKey, old] of entries) {
+    if (totalBytes + incoming <= CACHE_MAX_BYTES) return;
+    if (old.pending) continue;
     entries.delete(oldKey);
     release(old);
   }
 }
 
-export function rememberLocalUpload(uploadId: string, file: File): void {
+// `pending`: the file of a send not yet on the engine (see Entry).
+export function rememberLocalUpload(
+  uploadId: string,
+  file: File,
+  opts: {pending?: boolean} = {}
+): void {
   if (entries.has(uploadId)) return;
-  evictUntilFits(file.size);
+  const pending = !!opts.pending;
+  if (!pending) evictUntilFits(file.size);
   const objectUrl = URL.createObjectURL(file);
-  entries.set(uploadId, {objectUrl, bytes: file.size, refs: 1, file});
+  entries.set(uploadId, {objectUrl, bytes: file.size, refs: 1, file, pending});
   fileOfUrl.set(objectUrl, file);
-  totalBytes += file.size;
+  if (!pending) totalBytes += file.size;
 }
 
 // The engine's uploadId adopts the preview minted under the transfer key: the
 // SAME object URL answers both ids, so the pending bubble's <img> src string
 // is unchanged across the swap and the decoded picture is kept (minting a
 // second URL for the same file forced a visible reload at send completion).
-// True when toId now resolves; false when the source id has been evicted.
+// True when toId now resolves; false when the source id is not held.
 export function aliasLocalUpload(fromId: string, toId: string): boolean {
   if (entries.has(toId)) return true;
   const e = entries.get(fromId);
@@ -48,6 +68,27 @@ export function aliasLocalUpload(fromId: string, toId: string): boolean {
   e.refs++;
   entries.set(toId, e);
   return true;
+}
+
+// The send let go of `transferKey`: its file is on the engine (adopted by its
+// uploadId, see aliasLocalUpload) or the send was cancelled. The key's id goes;
+// an entry another id still holds becomes cache, counted and evictable.
+export function settleLocalUpload(transferKey: string): void {
+  const e = entries.get(transferKey);
+  if (!e) return;
+  entries.delete(transferKey);
+  if (e.pending && e.refs > 1) {
+    e.pending = false;
+    // Moved to the newest end: the album that was just sent is the last to go.
+    const ids = [...entries].filter(([, x]) => x === e).map(([id]) => id);
+    for (const id of ids) {
+      entries.delete(id);
+      entries.set(id, e);
+    }
+    evictUntilFits(e.bytes);
+    totalBytes += e.bytes;
+  }
+  release(e);
 }
 
 export function localUploadUrl(uploadId: string): string | undefined {
@@ -58,4 +99,11 @@ export function localUploadUrl(uploadId: string): string | undefined {
 // evicted, or for any other URL).
 export function localUploadFile(objectUrl: string): File | undefined {
   return fileOfUrl.get(objectUrl);
+}
+
+// Tests only.
+export function __localUploadStats(): {entries: number; countedBytes: number; pending: number} {
+  let pending = 0;
+  for (const e of new Set(entries.values())) if (e.pending) pending++;
+  return {entries: entries.size, countedBytes: totalBytes, pending};
 }
