@@ -37,38 +37,38 @@ const SHEET_MAX_WIDTH = 900;
 
 // A picked file larger than this only gets the one-byte probe, not a full read.
 const FULL_READ_MAX = 50 * 1024 * 1024;
+// A readability probe still unanswered after this long is logged once per pick.
+const PROBE_SLOW_MS = 4000;
 
 // Some Android Chrome pickers hand over a File whose bytes cannot be read at
 // all (NotReadableError), which only surfaced later as a vault and upload
-// failure. Read it once at pick time, log what came back, and report whether
-// the bytes are there.
-const probePickedFile = async (f: File, picker: 'image' | 'file'): Promise<boolean> => {
-  const dot = f.name.lastIndexOf('.');
-  const fields: Record<string, unknown> = {
-    picker,
-    nameLen: f.name.length,
-    ext: dot > 0 ? f.name.slice(dot + 1).toLowerCase().slice(0, 8) : '',
-    type: f.type,
-    size: f.size,
-    ageS: f.lastModified ? Math.round((Date.now() - f.lastModified) / 1000) : null
-  };
-  let readOk = false;
+// failure. Each picked file is read once AFTER it is staged: a photo only its
+// first byte (its preview decode and the upload read the rest, and fail
+// visibly), any other file whole up to FULL_READ_MAX. Resolves null when the
+// bytes are there, or the error's name and message.
+const probePickedFile = async (f: File): Promise<string | null> => {
   try {
-    fields.sliceBytes = (await f.slice(0, 1).arrayBuffer()).byteLength;
-    if (f.size > FULL_READ_MAX) {
-      fields.full = 'skipped';
-    } else {
+    await f.slice(0, 1).arrayBuffer();
+    if (!f.type.startsWith('image/') && f.size <= FULL_READ_MAX) {
       const bytesRead = (await f.arrayBuffer()).byteLength;
-      fields.bytesRead = bytesRead;
-      fields.sizeMatch = bytesRead === f.size;
+      if (bytesRead !== f.size) return `short read: ${bytesRead} of ${f.size}`;
     }
-    readOk = true;
+    return null;
   } catch (e) {
-    fields.err =
-      e instanceof Error ? `${e.name}: ${e.message}`.slice(0, 120) : String(e).slice(0, 120);
+    return e instanceof Error ? `${e.name}: ${e.message}`.slice(0, 120) : String(e).slice(0, 120);
   }
-  cyclog('attach.picked', {...fields, readOk});
-  return readOk;
+};
+
+// What a pick holds, without names: how many files of each type, and bytes.
+const pickShape = (files: File[]) => {
+  const types: Record<string, number> = {};
+  let bytes = 0;
+  for (const f of files) {
+    const t = (f.type || 'none').replace(/^image\//, '').slice(0, 24);
+    types[t] = (types[t] ?? 0) + 1;
+    bytes += f.size;
+  }
+  return {files: files.length, bytes, types};
 };
 
 // Chip fills. `!` beats the base light-secondary utility.
@@ -689,15 +689,19 @@ export function createComposerBlocks(deps: ComposerBlocksDeps) {
     renderBlocks();
   };
 
+  // Each file's chip is up before any of its bytes is read: admit() takes a
+  // file into the box at once, and a picked batch is rendered (and saved to the
+  // composition vault) once, in pick order.
+
   // Normalize a HEIC attachment through the shared intake helper before it is
   // queued for upload. The chip shows immediately (the same pending affordance
   // the picker path has always shown) while the decode runs; a decode failure
   // marks the chip failed with a retry that re-runs the conversion, so a raw
   // undecodable .heic is never uploaded behind the user's back.
-  const convertThenUpload = (st: Staged, source: File) => {
+  const convertThenUpload = (st: Staged, source: File, render = true) => {
     st.error = null;
     st.retry = () => convertThenUpload(st, source);
-    renderBlocks();
+    if (render) renderBlocks();
     heicToJpegForUpload(source).then(
       (jpeg) => {
         st.retry = undefined;
@@ -716,7 +720,10 @@ export function createComposerBlocks(deps: ComposerBlocksDeps) {
   // size and the limit: staged, it was copied whole into the composition vault,
   // then into the transfer vault and hashed (a minute and more on a phone),
   // only for the engine to refuse it at begin (1.38 GB, 2026-12-12).
-  const stage = (f: File, fromPage?: {label: string; page: string}) => {
+  const admit = (
+    f: File,
+    fromPage?: {label: string; page: string}
+  ): (ComposerBlock & {kind: 'attach'}) | null => {
     if (overCap(f.size, 'upload')) {
       cyclog('attach.too-large', {
         bytes: f.size,
@@ -725,48 +732,156 @@ export function createComposerBlocks(deps: ComposerBlocksDeps) {
         why: "over the engine's attachment cap: refused before any vault copy or hash"
       });
       toast(tooLargeCopy(f.size, KIND_CAP.upload), 6000);
-      return;
+      return null;
     }
     const st: Staged = {file: f, upload: null, progress: 0, done: false, error: null, fromPage};
-    blocks.push({kind: 'attach', staged: st});
+    const block: ComposerBlock & {kind: 'attach'} = {kind: 'attach', staged: st};
+    blocks.push(block);
 
-    if (isHeic(f)) {
-      convertThenUpload(st, f);
-    } else {
-      beginUploadAndDims(st);
-    }
+    if (isHeic(f)) convertThenUpload(st, f, false);
+    else beginUpload(st);
+    return block;
+  };
+  const stage = (f: File, fromPage?: {label: string; page: string}) => {
+    if (admit(f, fromPage)) renderBlocks();
   };
 
-  const takeFile = async (picker: HTMLInputElement) => {
-    const files = Array.from(picker.files ?? []);
-    picker.value = '';
-    if (!files.length) return;
+  // The picker handoff, checkpointed without names or contents: opened (under
+  // the tap), answered (change: the files the OS handed over, before any byte
+  // is read), backed out of (cancel), staged, then each file's readability.
+  // What the OS does between the open and the change (the native sheet, its
+  // Done, preparing or fetching the assets) is not visible to the page: a pick
+  // with an open and no change says only that no change arrived.
+  const openedAt = new WeakMap<HTMLInputElement, number>();
+  const kindOf = (picker: HTMLInputElement) => (picker === imagePicker ? 'image' : 'file');
+  const sinceOpen = (picker: HTMLInputElement) => {
+    const t = openedAt.get(picker);
+    return t === undefined ? null : Math.round(performance.now() - t);
+  };
+  const openPicker = (picker: HTMLInputElement) => {
+    // Synchronously in the tap's handler: the chooser needs its user activation
+    // (read before the click, which may consume it).
+    const ua = (navigator as Navigator & {userActivation?: {isActive: boolean}}).userActivation;
+    const activation = ua ? ua.isActive : null;
+    picker.click();
+    openedAt.set(picker, performance.now());
+    cyclog('attach.picker-open', {picker: kindOf(picker), activation});
+  };
 
-    const from = picker === imagePicker ? 'image' : 'file';
-    // One whole-file read at a time: read together, a 31-photo pick held the
-    // whole batch (82 MB on the owner's phone) in memory at once.
-    const readable: boolean[] = [];
-    for (const f of files) readable.push(await probePickedFile(f, from));
-    files.forEach((f, i) => {
-      if (readable[i]) stage(f);
+  // Read each staged file of a pick once, one at a time, in order, skipping any
+  // the user removed or sent meanwhile. An unreadable one leaves the box with
+  // the toast (as before, now after its chip showed): it would fail its whole
+  // message at Send.
+  const probeStaged = async (
+    from: 'image' | 'file',
+    picked: (ComposerBlock & {kind: 'attach'})[]
+  ) => {
+    const t0 = performance.now();
+    let slowest = 0;
+    let slowLogged = false;
+    let unreadable = 0;
+    let probed = 0;
+    for (let i = 0; i < picked.length; i++) {
+      const block = picked[i];
+      if (!blocks.includes(block)) continue;
+      const f = block.staged.file;
+      const t = performance.now();
+      const slow = setTimeout(() => {
+        if (slowLogged) return;
+        slowLogged = true;
+        cyclog('attach.probe-slow', {
+          picker: from,
+          at: i,
+          of: picked.length,
+          ms: Math.round(performance.now() - t),
+          why: "a picked file's first bytes are slow to come back; its chip is in the box, nothing waits on it"
+        });
+      }, PROBE_SLOW_MS);
+      const err = await probePickedFile(f);
+      clearTimeout(slow);
+      slowest = Math.max(slowest, performance.now() - t);
+      probed++;
+      if (!err) continue;
+      unreadable++;
+      const dot = f.name.lastIndexOf('.');
+      const ext = dot > 0 ? f.name.slice(dot + 1).toLowerCase() : '';
+      cyclog('attach.unreadable', {
+        picker: from,
+        at: i,
+        ext: ext.slice(0, 8),
+        type: f.type,
+        size: f.size,
+        err,
+        why: 'the picked bytes cannot be read here; the file is taken out of the box, not sent'
+      });
+      if (blocks.includes(block)) drop(block);
+    }
+    cyclog('attach.probed', {
+      picker: from,
+      files: picked.length,
+      probed,
+      unreadable,
+      ms: Math.round(performance.now() - t0),
+      slowestMs: Math.round(slowest)
     });
-    if (readable.includes(false)) {
+    if (unreadable) {
+      const what = from === 'image' ? 'photo' : 'file';
+      const lead = unreadable === 1 ? `This ${what} can't` : `${unreadable} ${what}s can't`;
       toast(
         from === 'image'
-          ? "This photo can't be read on this phone. Try picking it with File instead."
-          : "This file can't be read on this phone.",
+          ? `${lead} be read on this phone. Try picking ${unreadable === 1 ? 'it' : 'them'} with File instead.`
+          : `${lead} be read on this phone.`,
         6000
       );
     }
+  };
+
+  const takeFile = (picker: HTMLInputElement) => {
+    const files = Array.from(picker.files ?? []);
+    picker.value = '';
+    const from = kindOf(picker);
+    cyclog('attach.picker-change', {
+      picker: from,
+      ...pickShape(files),
+      msSinceOpen: sinceOpen(picker)
+    });
+    openedAt.delete(picker);
+    if (!files.length) return;
+
+    // Every chip goes up now, in pick order, before any byte is read: a read
+    // that is slow (or never answers) no longer holds the whole pick out of the
+    // box. Read first, a 53-photo pick showed nothing until all 53 reads were
+    // done (serial: their sum; together: the slowest), and a chat switch in
+    // between staged them into the other chat's box.
+    const t0 = performance.now();
+    const picked: (ComposerBlock & {kind: 'attach'})[] = [];
+    for (const f of files) {
+      const b = admit(f);
+      if (b) picked.push(b);
+    }
+    if (picked.length) renderBlocks();
+    cyclog('attach.staged', {
+      picker: from,
+      files: picked.length,
+      refused: files.length - picked.length,
+      ms: Math.round(performance.now() - t0)
+    });
+    void probeStaged(from, picked);
 
     if (!touchCapable) input.focus({preventScroll: true});
   };
-  filePicker.addEventListener('change', () => void takeFile(filePicker));
-  imagePicker.addEventListener('change', () => void takeFile(imagePicker));
+  filePicker.addEventListener('change', () => takeFile(filePicker));
+  imagePicker.addEventListener('change', () => takeFile(imagePicker));
+  for (const picker of [filePicker, imagePicker]) {
+    picker.addEventListener('cancel', () => {
+      cyclog('attach.picker-cancel', {picker: kindOf(picker), msSinceOpen: sinceOpen(picker)});
+      openedAt.delete(picker);
+    });
+  }
 
   const attachItems = (): CycMenuItem[] => [
-    {icon: 'image', text: 'Photo or Video', onClick: () => imagePicker.click()},
-    {icon: 'document', text: 'File', onClick: () => filePicker.click()}
+    {icon: 'image', text: 'Photo or Video', onClick: () => openPicker(imagePicker)},
+    {icon: 'document', text: 'File', onClick: () => openPicker(filePicker)}
   ];
 
   btnAttach.addEventListener('click', (e) => {

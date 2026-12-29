@@ -132,64 +132,153 @@ describe('picking a file', () => {
     Object.defineProperty(picker, 'files', {value: files, configurable: true});
     picker.dispatchEvent(new Event('change'));
   };
-  const picked = () => cyclog.mock.calls.filter(([event]) => event === 'attach.picked');
-  const unreadable = (name = 'IMG_0001.jpg') => {
-    const f = new File(['xyz'], name, {type: 'image/jpeg'});
-    f.arrayBuffer = () =>
-      Promise.reject(
-        new DOMException(
-          'The requested file could not be read, typically due to permission problems',
-          'NotReadableError'
-        )
-      );
+  const logged = (event: string) => cyclog.mock.calls.filter(([e]) => e === event);
+  const notReadable = () =>
+    Promise.reject(
+      new DOMException(
+        'The requested file could not be read, typically due to permission problems',
+        'NotReadableError'
+      )
+    );
+  // A File whose bytes cannot be read at all (the Android picker case): every
+  // read of it, whole or a slice, throws NotReadableError.
+  const unreadable = (name = 'IMG_0001.jpg', type = 'image/jpeg') => {
+    const f = new File(['xyz'], name, {type});
+    f.arrayBuffer = notReadable;
+    f.slice = () => {
+      const b = new Blob(['x']);
+      b.arrayBuffer = notReadable;
+      return b;
+    };
     return f;
   };
-  test('a readable photo is logged and staged as before', async () => {
+  test('a pick is in the box at once, before any byte is read; the checkpoints name no file', async () => {
     const {api} = makeBlocks();
-    pick(api.imagePicker, [png('holiday.png')]);
-    await vi.waitFor(() => expect(picked()).toHaveLength(1));
-    const fields = picked()[0][1];
-    expect(fields).toMatchObject({
+    const reads: string[] = [];
+    let chipsAtFirstRead = -1;
+    const f = png('holiday.png');
+    const slice = f.slice.bind(f);
+    f.slice = (...a: Parameters<Blob['slice']>) => {
+      if (chipsAtFirstRead < 0)
+        chipsAtFirstRead = api.blocksRow.querySelectorAll('.cyc-attach-chip').length;
+      reads.push('slice');
+      return slice(...a);
+    };
+    f.arrayBuffer = () => {
+      reads.push('whole');
+      return Promise.resolve(new ArrayBuffer(1));
+    };
+    pick(api.imagePicker, [f, pdf('notes.pdf')]);
+    // in the change handler: every chip is up before the first byte is asked for
+    expect(chipsAtFirstRead).toBe(2);
+    expect(api.staged().map((s) => s.file.name)).toEqual(['holiday.png', 'notes.pdf']);
+    expect(api.blocksRow.querySelectorAll('.cyc-attach-chip')).toHaveLength(2);
+    expect(logged('attach.picker-change')[0][1]).toMatchObject({
       picker: 'image',
-      nameLen: 11,
-      ext: 'png',
-      type: 'image/png',
-      size: 1,
-      sliceBytes: 1,
-      bytesRead: 1,
-      sizeMatch: true,
-      readOk: true
+      files: 2,
+      bytes: 2,
+      types: {png: 1, 'application/pdf': 1}
     });
-    expect(fields).not.toHaveProperty('err');
-    expect(JSON.stringify(fields)).not.toContain('holiday');
-    expect(api.staged()).toHaveLength(1);
-    const chip = api.blocksRow.querySelector('.cyc-attach-chip');
-    expect(chip.querySelector('.cyc-attach-name').textContent).toBe('holiday.png');
-    expect(chip.classList.contains('cyc-attach-failed')).toBe(false);
+    expect(logged('attach.staged')[0][1]).toMatchObject({picker: 'image', files: 2, refused: 0});
+    await vi.waitFor(() => expect(logged('attach.probed')).toHaveLength(1));
+    expect(logged('attach.probed')[0][1]).toMatchObject({files: 2, probed: 2, unreadable: 0});
+    // a photo is probed by its first byte only; its preview and upload read the rest
+    expect(reads).toEqual(['slice']);
+    expect(JSON.stringify(cyclog.mock.calls)).not.toMatch(/holiday|notes/);
+    expect(logged('attach.picked')).toHaveLength(0);
     expect(toast).not.toHaveBeenCalled();
   });
-  test('a photo whose bytes cannot be read is logged, not staged, and the toast says so', async () => {
+  test('a photo whose bytes cannot be read shows, then leaves the box with the toast and a log line', async () => {
     const {api} = makeBlocks();
     pick(api.imagePicker, [unreadable(), png()]);
-    await vi.waitFor(() => expect(picked()).toHaveLength(2));
-    const bad = picked().find(([, f]) => f.readOk === false)[1];
-    expect(bad).toMatchObject({picker: 'image', ext: 'jpg', size: 3, readOk: false});
+    expect(api.staged().map((s) => s.file.name)).toEqual(['IMG_0001.jpg', 'shot.png']);
+    await vi.waitFor(() => expect(toast).toHaveBeenCalledTimes(1));
+    const bad = logged('attach.unreadable')[0][1];
+    expect(bad).toMatchObject({picker: 'image', at: 0, ext: 'jpg', size: 3});
     expect(bad.err).toMatch(/^NotReadableError: The requested file could not be read/);
-    expect(bad).not.toHaveProperty('bytesRead');
     expect(api.staged().map((s) => s.file.name)).toEqual(['shot.png']);
     expect(api.blocksRow.querySelectorAll('.cyc-attach-chip')).toHaveLength(1);
-    expect(toast).toHaveBeenCalledTimes(1);
     expect(toast.mock.calls[0][0]).toBe(
       "This photo can't be read on this phone. Try picking it with File instead."
     );
+    expect(logged('attach.probed')[0][1]).toMatchObject({files: 2, unreadable: 1});
+  });
+  test('two unreadable photos: one toast that counts them', async () => {
+    const {api} = makeBlocks();
+    pick(api.imagePicker, [unreadable('a.jpg'), png(), unreadable('b.jpg')]);
+    await vi.waitFor(() => expect(toast).toHaveBeenCalledTimes(1));
+    expect(toast.mock.calls[0][0]).toBe(
+      "2 photos can't be read on this phone. Try picking them with File instead."
+    );
+    expect(api.staged().map((s) => s.file.name)).toEqual(['shot.png']);
   });
   test('an unreadable file from the File picker does not point back at File', async () => {
     const {api} = makeBlocks();
-    pick(api.filePicker, [unreadable('scan.jpg')]);
+    pick(api.filePicker, [unreadable('scan.pdf', 'application/pdf')]);
     await vi.waitFor(() => expect(toast).toHaveBeenCalledTimes(1));
-    expect(picked()[0][1]).toMatchObject({picker: 'file', readOk: false});
+    expect(logged('attach.unreadable')[0][1]).toMatchObject({picker: 'file'});
     expect(api.staged()).toHaveLength(0);
     expect(toast.mock.calls[0][0]).toBe("This file can't be read on this phone.");
+  });
+  test('a read that never answers holds nothing: every chip is up, in order, and the stall is logged once', async () => {
+    vi.useFakeTimers();
+    try {
+      const {api} = makeBlocks();
+      const stuck = png('IMG_2.png');
+      stuck.slice = () => {
+        const b = new Blob(['x']);
+        b.arrayBuffer = () => new Promise<ArrayBuffer>(() => {});
+        return b;
+      };
+      const files = [png('IMG_1.png'), stuck, png('IMG_3.png'), png('IMG_4.png')];
+      pick(api.imagePicker, files);
+      expect(api.staged().map((s) => s.file)).toEqual(files);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(logged('attach.probe-slow')).toHaveLength(1);
+      expect(logged('attach.probe-slow')[0][1]).toMatchObject({picker: 'image', at: 1, of: 4});
+      expect(api.staged().map((s) => s.file)).toEqual(files);
+      expect(toast).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  test('a chip removed (or sent) before its probe is not read', async () => {
+    const {api} = makeBlocks();
+    const reads: string[] = [];
+    const mk = (name: string) => {
+      const f = png(name);
+      const slice = f.slice.bind(f);
+      f.slice = (...a: Parameters<Blob['slice']>) => {
+        reads.push(name);
+        return slice(...a);
+      };
+      return f;
+    };
+    pick(api.imagePicker, [mk('a.png'), mk('b.png'), mk('c.png')]);
+    api.blocksRow.querySelectorAll<HTMLElement>('.cyc-attach-remove')[2].click();
+    await vi.waitFor(() => expect(logged('attach.probed')).toHaveLength(1));
+    expect(reads).toEqual(['a.png', 'b.png']);
+    expect(api.staged().map((s) => s.file.name)).toEqual(['a.png', 'b.png']);
+  });
+  test('the picker opens synchronously in the tap, and an open, a cancel and an empty answer are logged', () => {
+    const {api, btnAttach} = makeBlocks();
+    document.body.append(btnAttach);
+    const clicks = vi.spyOn(api.imagePicker, 'click').mockImplementation(() => {});
+    btnAttach.click();
+    const item = [...document.querySelectorAll<HTMLElement>('.cyc-menu-item')].find((e) =>
+      (e.textContent ?? '').includes('Photo or Video')
+    )!;
+    item.click();
+    expect(clicks).toHaveBeenCalledTimes(1);
+    expect(logged('attach.picker-open')[0][1]).toMatchObject({picker: 'image'});
+    api.imagePicker.dispatchEvent(new Event('cancel'));
+    expect(logged('attach.picker-cancel')[0][1]).toMatchObject({picker: 'image'});
+    expect(typeof logged('attach.picker-cancel')[0][1].msSinceOpen).toBe('number');
+    pick(api.imagePicker, []);
+    expect(logged('attach.picker-change')[0][1]).toMatchObject({files: 0, msSinceOpen: null});
+    expect(api.staged()).toHaveLength(0);
+    btnAttach.remove();
+    document.querySelectorAll('.cyc-sheet, .cyc-menu').forEach((e) => e.remove());
   });
 });
 // The owner's 31-photo pick (2026-12-24, dev 726ju) booted a fresh page every
@@ -383,27 +472,36 @@ describe('a large photo batch', () => {
     );
     expect(decodes.length).toBeLessThanOrEqual(1);
   });
-  test('picked files are read whole one at a time', async () => {
+  test('a 53-photo pick stages all 53 in one render, then probes them one at a time', async () => {
     let reading = 0;
     let most = 0;
     const slow = (name: string) => {
       const f = jpg(name);
-      f.arrayBuffer = async () => {
-        reading++;
-        most = Math.max(most, reading);
-        await new Promise((r) => setTimeout(r, 5));
-        reading--;
-        return new ArrayBuffer(1);
+      f.slice = () => {
+        const b = new Blob(['x']);
+        b.arrayBuffer = async () => {
+          reading++;
+          most = Math.max(most, reading);
+          await new Promise((r) => setTimeout(r, 1));
+          reading--;
+          return new ArrayBuffer(1);
+        };
+        return b;
       };
       return f;
     };
     const {api} = makeBlocks();
-    const files = [slow('a.jpg'), slow('b.jpg'), slow('c.jpg')];
+    const renders = vi.fn();
+    api.onBlocks(renders);
+    const files = Array.from({length: 53}, (_, i) => slow(`IMG_${5000 + i}.JPG`));
     Object.defineProperty(api.imagePicker, 'files', {value: files, configurable: true});
     api.imagePicker.dispatchEvent(new Event('change'));
-    await vi.waitFor(() => expect(api.staged()).toHaveLength(3));
+    expect(api.staged().map((s) => s.file)).toEqual(files);
+    expect(renders).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() =>
+      expect(cyclog.mock.calls.filter(([e]) => e === 'attach.probed')).toHaveLength(1)
+    );
     expect(most).toBe(1);
-    expect(api.staged().map((s) => s.file.name)).toEqual(['a.jpg', 'b.jpg', 'c.jpg']);
   });
 });
 describe('quotes and replies', () => {

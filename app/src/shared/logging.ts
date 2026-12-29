@@ -1,3 +1,13 @@
+// The picker handoff's checkpoints (composerBlocks.ts): never rate-capped, and
+// shipped at once rather than on the batch timer, so a page that dies right
+// after the OS hands a pick over still leaves the line that says it arrived.
+const PICKER_EVENTS = [
+  'attach.picker-open',
+  'attach.picker-change',
+  'attach.picker-cancel',
+  'attach.staged'
+];
+const SHIP_NOW_EVENTS = new Set(PICKER_EVENTS);
 const RING_MAX = 1500;
 const QUEUE_MAX = 600;
 const BURST_MAX = 60;
@@ -6,7 +16,7 @@ const SHIP_AT = 40;
 const GIVE_UP_AFTER = 5;
 const VALUE_MAX = 300;
 const SINK = '/clientlog';
-const MUST_SHIP_EVENTS = new Set(['send.pressed']);
+const MUST_SHIP_EVENTS = new Set(['send.pressed', ...PICKER_EVENTS]);
 
 type LogFields = Record<string, unknown>;
 
@@ -185,6 +195,7 @@ export function cyclog(event: string, fields: LogFields = {}) {
   const details = formatFields(fields);
   const line = `${new Date().toISOString()} app ${event} dev=${DEVICE} pg=${PAGE}${details ? ` ${details}` : ''}`;
   keep(line);
+  if (SHIP_NOW_EVENTS.has(event)) void ship();
   scheduleShip();
   console.debug(line);
 }
