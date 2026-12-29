@@ -87,6 +87,13 @@ export function createComposerVaultBridge(deps: {box(): ComposerBoxHandle}) {
    * (fkfm3, 2026-09-06, named live by reload.deferred unsent=true). */
   const unsettled = new Set<string>();
 
+  /* Sends from a chat's box whose intent row (and with it the deletion of the
+   * box's composition row) has not reached disk yet, by chat. A send that never
+   * lands (refused before its write, or cancelled while its files were parking)
+   * leaves its composition on disk: after a reload those blocks are back in the
+   * box, since no send of them exists. */
+  const owedSends = new Map<string, number>();
+
   const saveDraft = () => {
     if (!draftOwner) return;
 
@@ -265,12 +272,20 @@ export function createComposerVaultBridge(deps: {box(): ComposerBoxHandle}) {
      * composition is genuinely at risk across a reload and stays unsettled). */
     const voiceHeld = held.filter((b) => b.kind === 'voice' && b.staged?.file).length;
     const voiceStored = stored.filter((b) => b.kind === 'voice').length;
+    // A box emptied by a send whose intent row is not on disk yet keeps its
+    // composition row: that row goes in the intent's own write (sentAlongside).
+    // Dropped here, at the box's clear, a tab killed while the send's files
+    // were still being parked (seconds for a big batch) held the photos
+    // neither in the box nor as a send: a reload 1 s after Send of 53 lost 22
+    // of them (scratchpad/photo-batch/handoff, wip-53-sendreload1s).
     const previous = stored.length
       ? await composerVault.save(sessionId, stored)
-      : await composerVault.get(sessionId).then(async (p) => {
-          if (p) await composerVault.drop(sessionId, 'the box for this chat is empty now');
-          return p;
-        });
+      : owedSends.has(sessionId)
+        ? null
+        : await composerVault.get(sessionId).then(async (p) => {
+            if (p) await composerVault.drop(sessionId, 'the box for this chat is empty now');
+            return p;
+          });
     if (voiceStored >= voiceHeld) unsettled.delete(sessionId);
     if (!previous) return;
     const keeping = new Set(
@@ -397,20 +412,34 @@ export function createComposerVaultBridge(deps: {box(): ComposerBoxHandle}) {
   // and the composer's parked copies of its recordings. They go in the send's
   // own transaction, as its intent row lands: a tab killed at any point holds
   // the message either in the box or as an intent, never as both.
-  const sentAlongside = (id: string): Alongside => ({
-    stores: [COMPOSITIONS, CLIPS],
-    // The keys are read as the transaction opens: the box still holds the
-    // blocks then (it clears once the write has settled), and a copy parked
-    // after the send was pressed is caught too.
-    run: (tx) => {
-      tx.objectStore(COMPOSITIONS).delete(id);
-      for (const b of blocksOf(id)) {
-        const file = b.kind === 'voice' ? b.staged?.file : undefined;
-        const key = file && vaultKeyOf.get(file);
-        if (key) tx.objectStore(CLIPS).delete(key);
+  const sentAlongside = (id: string): Alongside => {
+    owedSends.set(id, (owedSends.get(id) ?? 0) + 1);
+    let landed = false;
+    return {
+      stores: [COMPOSITIONS, CLIPS],
+      // The keys are read as the transaction opens: the box still holds the
+      // blocks then (it clears once the write has settled), and a copy parked
+      // after the send was pressed is caught too.
+      run: (tx) => {
+        if (!landed) {
+          landed = true;
+          const n = (owedSends.get(id) ?? 1) - 1;
+          if (n > 0) owedSends.set(id, n);
+          else owedSends.delete(id);
+        }
+        tx.objectStore(COMPOSITIONS).delete(id);
+        for (const b of blocksOf(id)) {
+          const file = b.kind === 'voice' ? b.staged?.file : undefined;
+          const key = file && vaultKeyOf.get(file);
+          if (key) tx.objectStore(CLIPS).delete(key);
+        }
+        // Blocks put in the box after the press were saved under the same row
+        // this write just deleted: saved again, in a later transaction.
+        if (box().getBlocks().length && draftOwner === id)
+          setTimeout(() => void persistComposition(id), 0);
       }
-    }
-  });
+    };
+  };
 
   const draftIdentity = (id: string, text: string): DraftIdentity => {
     const current = readDrafts()[id];

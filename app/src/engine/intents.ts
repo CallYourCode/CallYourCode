@@ -264,7 +264,32 @@ export type Alongside = {stores: string[]; run: (tx: IDBTransaction) => void};
 // The row goes to disk after `after` settles: a send's row is written only
 // once the bytes it names are on disk, so a row on disk is always a row that
 // can be sent after a reload. A row removed while it waited is not written.
+// Rows whose first write waits on `after` (a send-files intent waits for every
+// file's bytes and transfer row), until that write has run. A later save of the
+// row (the drain marking it inflight, counting an attempt) goes after it: run
+// at once, it put the row on disk early, naming files not parked yet, and a
+// reload in that window failed the send with "N files are no longer on this
+// device" (a reload 1 s after Send of 53 photos: 22; scratchpad/photo-batch/
+// handoff, wip-53-sendreload1s).
+const gated = new Map<string, Promise<boolean>>();
+// The one save queued behind a gated first write: it writes the row as it is
+// then, so every later save while the gate holds is that same write.
+const behindGate = new Map<string, Promise<boolean>>();
+
 function save(i: Intent, after?: Promise<unknown>, alongside?: Alongside): Promise<boolean> {
+  const first = gated.get(i.id);
+  if (first && !after) {
+    let p = behindGate.get(i.id);
+    if (!p) {
+      p = first.then(() => {
+        behindGate.delete(i.id);
+        return live.get(i.id) === i ? save(i) : false;
+      });
+      behindGate.set(i.id, p);
+    }
+    writes.set(i.id, p);
+    return p;
+  }
   const write = () =>
     transactionOn([INTENTS, ...(alongside?.stores ?? [])], 'readwrite', (s, tx) => {
       alongside?.run(tx);
@@ -280,6 +305,12 @@ function save(i: Intent, after?: Promise<unknown>, alongside?: Alongside): Promi
       )
     : write();
   writes.set(i.id, p);
+  if (after) {
+    gated.set(i.id, p);
+    void p.finally(() => {
+      if (gated.get(i.id) === p) gated.delete(i.id);
+    });
+  }
   return p;
 }
 
@@ -628,6 +659,8 @@ export function __resetForTest(): void {
   live.clear();
   seqOf.clear();
   writes.clear();
+  gated.clear();
+  behindGate.clear();
   changeSubs.clear();
   remoteSubs.clear();
   reapedIds.clear();
