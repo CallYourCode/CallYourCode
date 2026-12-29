@@ -93,24 +93,36 @@ export function createComposerVaultBridge(deps: {box(): ComposerBoxHandle}) {
    * next to whatever is in the box now, so a tab killed in between finds them
    * in the box after a reload; the send is not on disk to resume.
    * Each send ends exactly once, and the row then mirrors what is left:
+   * - committing: its intent transaction exists (sentAlongside.run ran) and
+   *   has not been heard back from. Any composition row written by a
+   *   transaction created after it runs after it (IndexedDB runs overlapping
+   *   read-write transactions in creation order), so that transaction reads
+   *   the send's intent row and keeps the send's blocks only if the row is not
+   *   on disk (the send's transaction aborted). Rows computed before their
+   *   write landed after the send's own transaction: the sent photos back in
+   *   the box with the send on disk too (50 then 3; scratchpad/photo-batch/
+   *   overlap);
    * - landed: its intent row is on disk; its own transaction wrote the row
-   *   without its blocks (sentAlongside.run), so it is a resumable send now;
+   *   without its blocks, so it is a resumable send now;
    * - dropped: it will never be written (cancelled while parking, its row
    *   removed or refused before the write); its blocks leave the row;
-   * - aborted: the transaction that carried its row failed; its blocks stay on
-   *   disk (the send lives in this page's memory only) until the engine takes
-   *   the send (dropDraft).
+   * - aborted: the transaction that carried its row failed, so nothing it
+   *   wrote is on disk; its blocks are owed again (every row written since
+   *   kept them, having found no intent row), and stay (the send lives in this
+   *   page's memory only) until the engine takes the send (dropDraft).
    * A counter that only the landing transaction decremented stayed above zero
    * after a cancel, so a cancelled batch (53 of 53) and photos later removed by
    * hand came back after a reload (scratchpad/photo-batch/handoff, verifier). */
   type OwedSend = {
     id: string;
+    // the send's intent id, from its claim
+    cid?: string;
     blocks: ComposerBlock[];
-    state: 'made' | 'owed' | 'aborted' | 'landed' | 'dropped';
+    state: 'made' | 'owed' | 'committing' | 'aborted' | 'landed' | 'dropped';
   };
   const owed: OwedSend[] = [];
-  const owedVersion = new Map<string, number>();
-  const bumpOwed = (id: string) => owedVersion.set(id, (owedVersion.get(id) ?? 0) + 1);
+  // Recording keys whose park is still in flight: not named by a row yet.
+  const parking = new Set<string>();
   const owedBlocksOf = (id: string, except?: OwedSend): ComposerBlock[] =>
     owed.filter((t) => t.id === id && t !== except).flatMap((t) => t.blocks);
 
@@ -207,6 +219,7 @@ export function createComposerVaultBridge(deps: {box(): ComposerBoxHandle}) {
     const key = clipCid.get(file) ?? crypto.randomUUID?.() ?? `k${Date.now()}-${Math.random()}`;
 
     vaultKeyOf.set(file, key);
+    parking.add(key);
     vaultHolds.writing++;
     const ok = await clipVault
       .park({
@@ -220,6 +233,7 @@ export function createComposerVaultBridge(deps: {box(): ComposerBoxHandle}) {
       })
       .finally(() => {
         vaultHolds.writing--;
+        parking.delete(key);
       });
     if (ok) {
       retried.delete(sessionId);
@@ -262,17 +276,42 @@ export function createComposerVaultBridge(deps: {box(): ComposerBoxHandle}) {
   const blocksOf = (id: string): ComposerBlock[] =>
     id === draftOwner ? box().getBlocks() : (stagedFor.get(id) ?? []);
 
-  // Blocks of sends whose intent row is on disk: never written to a
-  // composition row again (a text send's box still holds its blocks while its
-  // row lands, and clears only after). Put back in a box, a block is the
+  // Blocks of sends whose intent transaction exists (committing) or landed:
+  // never in a composition row computed from then on (a text send's box still
+  // holds its blocks while its row lands, and clears only after). An aborted
+  // send's blocks come back out of here; put back in a box, a block is the
   // box's again (putBlocksBack).
   const sentBlocks = new WeakSet<ComposerBlock>();
 
-  // What the composition row holds: blocks of sends from this box not on disk
-  // yet, then the box (a block in both counts once), minus what was sent.
-  const heldFor = (id: string, except?: OwedSend): ComposerBlock[] =>
-    [...new Set([...owedBlocksOf(id, except), ...blocksOf(id)])].filter(
-      (b) => !sentBlocks.has(b) && !except?.blocks.includes(b)
+  // What the composition row holds: blocks of sends from this box not on disk,
+  // then the box (a block in both counts once), minus what was sent. A
+  // committing send counts as not on disk only when `absent` says its intent
+  // row was not found ('all': every committing send counts, the most a row
+  // can need; used to park recordings and size the write, never to write).
+  const heldFor = (
+    id: string,
+    except?: OwedSend,
+    absent?: Set<string> | 'all'
+  ): ComposerBlock[] => {
+    const isAbsent = (t: OwedSend) =>
+      absent === 'all' || (!!absent && !!t.cid && absent.has(t.cid));
+    const live = owed.filter(
+      (t) =>
+        t.id === id &&
+        t !== except &&
+        t.state !== 'dropped' &&
+        (t.state !== 'committing' || isAbsent(t))
+    );
+    const revived = new Set(live.filter((t) => t.state === 'committing').flatMap((t) => t.blocks));
+    return [...new Set([...live.flatMap((t) => t.blocks), ...blocksOf(id)])].filter(
+      (b) => (revived.has(b) || !sentBlocks.has(b)) && !except?.blocks.includes(b)
+    );
+  };
+  // The intent ids a row written now has to look up: sends from this box whose
+  // own transaction exists and has not been heard back from.
+  const committingCids = (id: string, except?: OwedSend): string[] =>
+    owed.flatMap((t) =>
+      t.id === id && t !== except && t.state === 'committing' && t.cid ? [t.cid] : []
     );
 
   clipVault.holding(() => {
@@ -281,7 +320,7 @@ export function createComposerVaultBridge(deps: {box(): ComposerBoxHandle}) {
     if (draftOwner) ids.add(draftOwner);
     for (const t of owed) ids.add(t.id);
     for (const id of ids) {
-      for (const b of heldFor(id)) {
+      for (const b of heldFor(id, undefined, 'all')) {
         if (b.kind !== 'voice') continue;
         const file = b.staged?.file;
         const key = file && vaultKeyOf.get(file);
@@ -296,7 +335,7 @@ export function createComposerVaultBridge(deps: {box(): ComposerBoxHandle}) {
     if (draftOwner) ids.add(draftOwner);
 
     for (const t of owed) ids.add(t.id);
-    return new Set([...ids].filter((id) => heldFor(id).length > 0));
+    return new Set([...ids].filter((id) => heldFor(id, undefined, 'all').length > 0));
   });
 
   // The blocks this page last wrote to each composition row (cleared before
@@ -315,43 +354,65 @@ export function createComposerVaultBridge(deps: {box(): ComposerBoxHandle}) {
   const sameStored = (a: StoredBlock[] | undefined, b: StoredBlock[]): boolean =>
     !!a && a.length === b.length && a.every((x, i) => sameBlock(x, b[i]));
 
+  // Writes to each composition row, counted as their transactions are created
+  // (this page's writes and its sends' own): `onDisk` is only believed when no
+  // other write was created after the one that set it.
+  const rowWrites = new Map<string, number>();
+  const bumpRow = (id: string) => {
+    const n = (rowWrites.get(id) ?? 0) + 1;
+    rowWrites.set(id, n);
+    return n;
+  };
+
   const writeComposition = async (sessionId: string): Promise<void> => {
-    const version = owedVersion.get(sessionId);
-    const held = heldFor(sessionId);
-    const stored = await storable(sessionId, held);
-    // A send from this box ended while the blocks were being prepared: this
-    // write would put back a landed send's blocks (or drop an aborted one's).
-    if (owedVersion.get(sessionId) !== version) return writeComposition(sessionId);
-    // While a send from this box is owed, a row that already holds exactly
-    // this (the box clearing at the send) is not written again. Rewritten,
-    // every Send copied the whole batch into the vault once more while its
-    // files were being parked.
-    if (owedBlocksOf(sessionId).length && sameStored(onDisk.get(sessionId), stored)) {
-      unsettled.delete(sessionId);
+    // Recordings are parked first (their keys); which blocks the row holds is
+    // decided only as its transaction is created (composerVault.writeAt), so
+    // a send whose transaction was created before is already out of it.
+    const pre = heldFor(sessionId, undefined, 'all');
+    await storable(sessionId, pre);
+    let held: ComposerBlock[] = [];
+    let mine = 0;
+    const {previous, wrote, ok} = await composerVault.writeAt(
+      sessionId,
+      {
+        readsIntents: owedBlocksOf(sessionId).length > 0,
+        lookups: () => committingCids(sessionId),
+        compute: (onDiskCids) => {
+          held = heldFor(
+            sessionId,
+            undefined,
+            new Set(committingCids(sessionId).filter((c) => !onDiskCids.has(c)))
+          );
+          const stored = storedNow(held);
+          // The blocks of a send not on disk yet are in `held`: an empty box at
+          // the send's clear does not drop them (dropped there, a reload 1 s
+          // after Send of 53 lost 22). A row that already holds exactly this
+          // while a send is owed is not written again: rewritten, every Send
+          // copied the whole batch into the vault once more while its files
+          // were being parked.
+          if (owedBlocksOf(sessionId).length && sameStored(onDisk.get(sessionId), stored))
+            return null;
+          onDisk.delete(sessionId);
+          mine = bumpRow(sessionId);
+          return stored;
+        }
+      },
+      pre.reduce((n, b) => n + (b.kind === 'attach' ? b.staged.file.size : 0), 0)
+    );
+    if (wrote === null) {
+      if (ok) unsettled.delete(sessionId);
       return;
     }
+    if (ok && wrote.length && rowWrites.get(sessionId) === mine) onDisk.set(sessionId, wrote);
     /* Complete = every voice block made it into the row (a clip the vault
      * refused is excluded by storable and retried; until it lands, this
      * composition is genuinely at risk across a reload and stays unsettled). */
     const voiceHeld = held.filter((b) => b.kind === 'voice' && b.staged?.file).length;
-    const voiceStored = stored.filter((b) => b.kind === 'voice').length;
-    // The blocks of a send not on disk yet are in `held` (heldFor): an empty
-    // box at the send's clear does not drop them. Dropped there, a tab killed
-    // while the files were still being parked held the photos neither in the
-    // box nor as a send (a reload 1 s after Send of 53 lost 22 of them).
-    onDisk.delete(sessionId);
-    const previous = stored.length
-      ? await composerVault.save(sessionId, stored, (ok) => {
-          if (ok) onDisk.set(sessionId, stored);
-        })
-      : await composerVault.get(sessionId).then(async (p) => {
-          if (p) await composerVault.drop(sessionId, 'the box for this chat is empty now');
-          return p;
-        });
-    if (voiceStored >= voiceHeld) unsettled.delete(sessionId);
-    if (!previous) return;
+    const voiceStored = wrote.filter((b) => b.kind === 'voice').length;
+    if (ok && voiceStored >= voiceHeld) unsettled.delete(sessionId);
+    if (!ok || !previous) return;
     const keeping = new Set(
-      stored.filter((b) => b.kind === 'voice').map((b) => (b as {vaultKey: string}).vaultKey)
+      wrote.filter((b) => b.kind === 'voice').map((b) => (b as {vaultKey: string}).vaultKey)
     );
     for (const b of previous.blocks) {
       if (b.kind !== 'voice' || keeping.has(b.vaultKey)) continue;
@@ -477,7 +538,6 @@ export function createComposerVaultBridge(deps: {box(): ComposerBoxHandle}) {
     const at = owed.indexOf(t);
     if (at >= 0) owed.splice(at, 1);
     t.state = state;
-    bumpOwed(t.id);
     void persistComposition(t.id);
   };
 
@@ -500,7 +560,8 @@ export function createComposerVaultBridge(deps: {box(): ComposerBoxHandle}) {
       }
       const file = b.staged?.file;
       const key = file && vaultKeyOf.get(file);
-      if (!file || !key) return [];
+      // a recording still being parked is left to the write after its park
+      if (!file || !key || parking.has(key)) return [];
       return [{kind: 'voice', clip: {...b.clip, blob: null}, vaultKey: key, mime: file.type}];
     });
 
@@ -514,47 +575,67 @@ export function createComposerVaultBridge(deps: {box(): ComposerBoxHandle}) {
     const t: OwedSend = {id, blocks: blocksOf(id).slice(), state: 'made'};
     return {
       stores: [COMPOSITIONS, CLIPS],
-      claim: () => {
+      claim: (cid) => {
         if (t.state !== 'made' && t.state !== 'dropped') return;
+        t.cid = cid;
         t.state = 'owed';
         owed.push(t);
-        bumpOwed(id);
         void persistComposition(id);
       },
+      // Runs as the send's transaction is created: the ordering point.
       run: (tx) => {
-        onDisk.delete(id);
-        const rest = heldFor(id, t);
-        const stored = storedNow(rest);
-        if (stored.length) {
-          tx.objectStore(COMPOSITIONS).put({
-            sessionId: id,
-            blocks: stored,
-            bytes: stored.reduce((n, b) => n + (b.kind === 'attach' ? b.file.size : 0), 0),
-            ts: Date.now()
-          });
-        } else {
-          tx.objectStore(COMPOSITIONS).delete(id);
+        if (t.state === 'owed' || t.state === 'aborted') {
+          t.state = 'committing';
+          for (const b of t.blocks) sentBlocks.add(b);
         }
+        onDisk.delete(id);
+        bumpRow(id);
+        // the row as this transaction leaves it: sends created before it are
+        // looked up in it (on disk: sent; not: their transaction aborted)
+        const pending = committingCids(id, t);
+        composerVault.afterIntentReads(tx, pending, (found) => {
+          // (a send whose transaction was created after this one runs after
+          // it: its blocks are still this row's)
+          const absent = committingCids(id, t).filter((c) => !found.has(c));
+          const rest = heldFor(id, t, new Set(absent));
+          const stored = storedNow(rest);
+          if (stored.length) {
+            tx.objectStore(COMPOSITIONS).put({
+              sessionId: id,
+              blocks: stored,
+              bytes: stored.reduce((n, b) => n + (b.kind === 'attach' ? b.file.size : 0), 0),
+              ts: Date.now()
+            });
+          } else {
+            tx.objectStore(COMPOSITIONS).delete(id);
+          }
+        });
+        // its recordings' parked copies go with it (only its own)
         for (const b of t.blocks) {
-          if (rest.includes(b)) continue;
           const file = b.kind === 'voice' ? b.staged?.file : undefined;
           const key = file && vaultKeyOf.get(file);
           if (key) tx.objectStore(CLIPS).delete(key);
         }
       },
       landed: () => {
-        if (t.state !== 'owed' && t.state !== 'aborted') return;
-        for (const b of t.blocks) sentBlocks.add(b);
-        endOwed(t, 'landed');
+        if (t.state === 'committing') endOwed(t, 'landed');
+        else if (t.state === 'dropped' && owed.includes(t)) endOwed(t, 'dropped');
       },
+      // Nothing it wrote is on disk, rows computed since left its blocks out:
+      // they are owed again and written back, after those rows.
       aborted: () => {
-        if (t.state !== 'owed') return;
+        if (t.state === 'dropped' && owed.includes(t)) return endOwed(t, 'dropped');
+        if (t.state !== 'committing') return;
         t.state = 'aborted';
-        bumpOwed(id);
+        for (const b of t.blocks) sentBlocks.delete(b);
+        onDisk.delete(id);
         void persistComposition(id);
       },
+      // Cancelled before its transaction exists (or while it commits: the
+      // blocks stay out, the user let them go).
       dropped: () => {
         if (t.state === 'owed' || t.state === 'aborted') endOwed(t, 'dropped');
+        else if (t.state === 'committing') t.state = 'dropped';
       }
     };
   };

@@ -267,7 +267,7 @@ async function onNotice(n: Notice): Promise<void> {
 export type Alongside = {
   stores: string[];
   run: (tx: IDBTransaction) => void;
-  claim?: () => void;
+  claim?: (id: string) => void;
   landed?: () => void;
   aborted?: () => void;
   dropped?: () => void;
@@ -509,7 +509,7 @@ export function put(
     seqOf.set(row.id, order++);
     trim(row.engineKey);
   }
-  opts.alongside?.claim?.();
+  opts.alongside?.claim?.(row.id);
   save(row, opts.after, opts.alongside);
   changed(row.engineKey);
   return row;
