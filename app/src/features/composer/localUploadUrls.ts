@@ -21,17 +21,20 @@ type Entry = {objectUrl: string; bytes: number; refs: number; file: File; pendin
 const entries = new Map<string, Entry>();
 // Painters waiting for a pending id whose file is not at hand yet: after a
 // reload the pending album paints before its files are read back from the
-// vault. Each waiter resolves with the file once it is remembered, or with
-// undefined once the send lets go of the id without one (the file is gone, or
-// the send went): nothing waits forever.
-type Waiter = {promise: Promise<File | undefined>; resolve: (f?: File) => void};
+// vault. Each waiter resolves with the file once it is remembered; with a src
+// to paint instead when the file is not coming back but a copy exists (its
+// upload finished and the vault let its bytes go: the engine's copy); or with
+// undefined once the send lets go of the id with neither (the bytes are gone,
+// or the send went). Nothing waits forever.
+export type LocalUploadAnswer = File | string | undefined;
+type Waiter = {promise: Promise<LocalUploadAnswer>; resolve: (a?: LocalUploadAnswer) => void};
 const waiting = new Map<string, Waiter>();
 
-function wake(id: string, file?: File) {
+function wake(id: string, answer?: LocalUploadAnswer) {
   const w = waiting.get(id);
   if (!w) return;
   waiting.delete(id);
-  w.resolve(file);
+  w.resolve(answer);
 }
 
 // The src a painter is handed for a pending photo whose file is still being
@@ -40,13 +43,13 @@ function wake(id: string, file?: File) {
 export const PENDING_LOCAL_SRC = 'cyc-pending-local:';
 export const pendingLocalSrc = (uploadId: string) => PENDING_LOCAL_SRC + uploadId;
 
-export function whenLocalUpload(uploadId: string): Promise<File | undefined> {
+export function whenLocalUpload(uploadId: string): Promise<LocalUploadAnswer> {
   const e = entries.get(uploadId);
   if (e) return Promise.resolve(e.file);
   let w = waiting.get(uploadId);
   if (!w) {
-    let resolve!: (f?: File) => void;
-    const promise = new Promise<File | undefined>((r) => (resolve = r));
+    let resolve!: (a?: LocalUploadAnswer) => void;
+    const promise = new Promise<LocalUploadAnswer>((r) => (resolve = r));
     w = {promise, resolve};
     waiting.set(uploadId, w);
   }
@@ -54,9 +57,9 @@ export function whenLocalUpload(uploadId: string): Promise<File | undefined> {
 }
 
 // No file is coming for this id (its bytes are not in the vault, or its send
-// went): its waiting painters stop waiting.
-export function abandonLocalUpload(uploadId: string): void {
-  wake(uploadId);
+// went): its waiting painters stop waiting, or paint `instead`.
+export function abandonLocalUpload(uploadId: string, instead?: string): void {
+  wake(uploadId, instead);
 }
 // object URL -> its file, so a preview painter can read the picked bytes
 // directly (and keep them) instead of depending on the URL staying unrevoked.

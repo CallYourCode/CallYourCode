@@ -985,6 +985,7 @@ export {
   cancelAttachmentSend,
   isLocalTransferKey,
   restoreLocalPreview,
+  uploadedIdOf,
   wordsMarker,
   type AttachFile,
   type AttachSendOpts

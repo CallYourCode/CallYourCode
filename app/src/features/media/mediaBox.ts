@@ -182,11 +182,12 @@ export function setTunnelSrc(img: HTMLImageElement, url: string, need?: Need): v
   if (url.startsWith(PENDING_LOCAL_SRC)) {
     const id = url.slice(PENDING_LOCAL_SRC.length);
     loading(true);
-    void whenLocalUpload(id).then((file) => {
+    void whenLocalUpload(id).then((got) => {
       if (img.dataset.cycSrc !== url) return;
-      const local = file ? localUploadUrl(id) : undefined;
-      if (!local) return loading(false);
-      setTunnelSrc(img, local, need);
+      // the file, or the copy to paint instead (an upload already finished)
+      const src = typeof got === 'string' ? got : got ? localUploadUrl(id) : undefined;
+      if (!src) return loading(false);
+      setTunnelSrc(img, src, need);
     });
     return;
   }

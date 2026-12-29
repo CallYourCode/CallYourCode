@@ -19,6 +19,7 @@ import type {CycReplyTo} from '../../types';
 import type {CycUpload} from '../contract';
 import type {CycEngineMessage} from './types';
 import {notifyNow, sessions} from './registry';
+import {uploadUrl} from './urls';
 import {stampRowId} from './rows/core';
 import {discardSend, findByCid, quoteForWire, writeAndArm} from './sends';
 
@@ -116,14 +117,28 @@ export function restoreLocalPreview(key: string): Promise<void> {
         (i) => i.kind === 'send-files' && (i.payload as SendPayload).transferKeys?.includes(key)
       );
     const mt = intent ? (intent.payload as SendPayload).attachMeta?.[key] : undefined;
-    if (!mt?.image) return abandonLocalUpload(key);
+    if (!intent || !mt?.image) return abandonLocalUpload(key);
     const rec = await clipVault.get(key).catch((): null => null);
     if (previews.has(key)) return;
-    if (!rec) return abandonLocalUpload(key);
+    if (!rec) {
+      // An upload that finished lets its parked bytes go: its tiles paint the
+      // engine's copy, which exists (the message still waits for the rest).
+      const done = uploadedIdOf(key);
+      return abandonLocalUpload(key, done ? uploadUrl(intent.sessionId, done) : undefined);
+    }
     holdPreview(key, new File([rec.blob], mt.name, {type: rec.mime}), true);
   })().finally(() => restoring.delete(key));
   restoring.set(key, job);
   return job;
+}
+
+// The engine's uploadId of a pending send's file whose own upload finished
+// (the message goes once all of them have): its picture exists on the engine.
+export function uploadedIdOf(key: string): string | undefined {
+  const row = transfers.rowOf(key);
+  if (row?.state !== 'done') return undefined;
+  const id = (row.result as CycUpload | undefined)?.uploadId;
+  return typeof id === 'string' && id ? id : undefined;
 }
 
 // An upload id the engine has never seen: the transfer key of a send whose

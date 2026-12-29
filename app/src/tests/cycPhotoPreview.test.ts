@@ -259,6 +259,16 @@ describe('chat photos', () => {
     expect(holder.className).not.toMatch(/cyc-media-pulse/);
     expect(__localUploadStats().waiting).toBe(0);
   });
+  test("a pending photo whose upload already finished paints the engine's copy it is pointed to", async () => {
+    const bytes = new File(['e'], 'e.jpg', {type: 'image/jpeg'});
+    imageBlob.mockResolvedValue(bytes);
+    const img = box();
+    setTunnelSrc(img, pendingLocalSrc('key-e'), {w: 320, h: 320, fit: 'cover'});
+    abandonLocalUpload('key-e', 'http://127.0.0.1:1/upload/up-E');
+    await vi.waitFor(() => expect(img.src).toMatch(/preview$/));
+    expect(imageBlob).toHaveBeenCalledWith('http://127.0.0.1:1/upload/up-E', expect.anything());
+    expect(img.dataset.cycSrc).toBe('http://127.0.0.1:1/upload/up-E');
+  });
   test('a pending photo whose file never comes stops pulsing; one repainted with another source is left alone', async () => {
     const gone = box();
     setTunnelSrc(gone, pendingLocalSrc('key-g'), {w: 320, h: 320, fit: 'cover'});

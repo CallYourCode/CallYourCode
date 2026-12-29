@@ -713,6 +713,9 @@ export function createRenderHub(deps: RenderHubDeps) {
         const local = localUploadUrl(u.uploadId);
         if (local) return local;
         if (!engine.isLocalTransferKey(u.uploadId)) return engine.uploadUrl(s.id, u.uploadId);
+        // this file's own upload finished (the message waits for the rest)
+        const done = engine.uploadedIdOf(u.uploadId);
+        if (done) return engine.uploadUrl(s.id, done);
         if (!u.image) return '';
         void engine.restoreLocalPreview(u.uploadId);
         return pendingLocalSrc(u.uploadId);
@@ -733,8 +736,11 @@ export function createRenderHub(deps: RenderHubDeps) {
             if (u.image) {
               // The viewer resolves the picture itself: engine URL as the cache
               // key, the local object URL looked up live, then the wire.
+              // A pending send's file names its engine copy once its upload
+              // finished; a transfer key is never asked of the engine.
+              const id = engine.uploadedIdOf(u.uploadId) ?? u.uploadId;
               media.openAlbumAt(uploadKey(u.uploadId), {
-                url: engine.uploadUrl(s.id, u.uploadId),
+                url: engine.uploadUrl(s.id, id),
                 name: u.name,
                 local: () => localUploadUrl(u.uploadId)
               });

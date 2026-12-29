@@ -42,8 +42,8 @@ vi.mock('@/features/composer/localUploadUrls', () => ({
   settleLocalUpload: (id: string): void => {
     shared.settled.push(id);
   },
-  abandonLocalUpload: (id: string): void => {
-    shared.abandoned.push(id);
+  abandonLocalUpload: (id: string, instead?: string): void => {
+    shared.abandoned.push(instead ? `${id} => ${instead}` : id);
   }
 }));
 
@@ -112,6 +112,7 @@ import {
   isLocalTransferKey,
   restoreLocalPreview,
   sendAttachments,
+  uploadedIdOf,
   wordsMarker,
   __resetForTest
 } from '../engine/store/attachSend';
@@ -170,7 +171,8 @@ function plantConn(): Planted {
       sendText: (...a: unknown[]) => {
         sent.push(a);
         return true;
-      }
+      },
+      uploadUrl: (id: string) => `http://engine.test/upload/${id}`
     }
   } as unknown as Conn;
   conns.push(conn);
@@ -552,6 +554,52 @@ describe('attachments over the transfer queue', () => {
     expect(shared.settled).toEqual([]);
     expect(isLocalTransferKey('k-a')).toBe(true);
     expect(planted.sent).toHaveLength(0);
+  });
+
+  test("after a reload a pending photo whose own upload finished paints the engine's copy", async () => {
+    plantIntent({
+      cid: 'cid-done',
+      sessionId: SID,
+      ts: 1000,
+      text: '',
+      kind: 'text',
+      wire: '',
+      words: [],
+      transferKeys: ['k-d', 'k-e'],
+      attachMeta: {
+        'k-d': {name: 'd.png', mime: 'image/png', size: 300, image: true, at: 0, wireAt: 0},
+        'k-e': {name: 'e.png', mime: 'image/png', size: 300, image: true, at: 0, wireAt: 0}
+      }
+    });
+    for (const k of ['k-d', 'k-e'])
+      rows.set(k, {
+        key: k,
+        id: 'x' + k,
+        sessionId: SID,
+        kind: 'upload',
+        blobKey: k,
+        size: 300,
+        mime: 'image/png',
+        name: k + '.png',
+        ownerCid: 'cid-done',
+        sha256: 'x',
+        chunk: 262144,
+        acked: [0],
+        state: 'queued',
+        attempts: 0,
+        createdAt: 1000,
+        updatedAt: 1000
+      });
+    // k-d's upload finished and the vault let its bytes go; k-e is still moving
+    vault.set('k-e', {blob: png(300), mime: 'image/png'});
+    finish('k-d', 'up-D');
+    expect(uploadedIdOf('k-d')).toBe('up-D');
+    expect(uploadedIdOf('k-e')).toBeUndefined();
+    await restoreLocalPreview('k-d');
+    await restoreLocalPreview('k-e');
+    expect(previews).toEqual(['k-e']);
+    expect(shared.abandoned).toHaveLength(1);
+    expect(shared.abandoned[0]).toMatch(/^k-d => .*\/upload\/up-D$/);
   });
 
   test('reload with a row gone before it: failed, nothing re-queued, no wire', async () => {
