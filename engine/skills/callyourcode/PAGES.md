@@ -39,7 +39,7 @@ cyc.close();
   cookies, IndexedDB, window.open, downloads or form submission.
 - https CDNs work (scripts, styles, fonts, fetch); plain http and ws do not,
   so nothing on localhost is reachable.
-- 1MB max for a page or nothing shows (2MB for other files); submit bodies
+- 100MB max for a page or nothing shows (16MB for other files); submit bodies
   64KB (100 per page); saved state 256KB, one record, overwritten each save.
 
 ## Theme and screen

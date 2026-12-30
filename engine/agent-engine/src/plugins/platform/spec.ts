@@ -26,7 +26,7 @@ export const PLUGIN_ID_RE = /^[a-z0-9-]{1,64}$/;
  * These are the section-3 budgets, written where the code that enforces them
  * can import them rather than spelled again per call site. */
 export const CARD_HTML_MAX_BYTES = 128 * 1024; // a card is HTML+CSS, no scripts
-export const PANEL_HTML_MAX_BYTES = 1024 * 1024; // same cap as a shown page
+export const PANEL_HTML_MAX_BYTES = 1024 * 1024; // plugin panels have their own cap
 export const RPC_ARGS_MAX_BYTES = 256 * 1024; // body in
 
 export const RPC_REPLY_MAX_BYTES = 16 * 1024 * 1024; // json out

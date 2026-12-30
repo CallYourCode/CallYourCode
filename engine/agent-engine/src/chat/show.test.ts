@@ -197,21 +197,21 @@ test("binaryMime maps known types and falls back to octet-stream", () => {
 
 // ------------------------------------------------------------------- the caps
 
-test("a page gets a smaller cap than a document", () => {
+test("an HTML page gets a larger cap than a document", () => {
   expect(capFor("html")).toBe(SHOW_HTML_MAX_BYTES);
   expect(capFor("markdown")).toBe(SHOW_MAX_BYTES);
   expect(capFor("text")).toBe(SHOW_MAX_BYTES);
   expect(capFor("diff")).toBe(SHOW_MAX_BYTES);
   expect(capFor("image")).toBe(SHOW_MAX_BYTES);
-  expect(SHOW_HTML_MAX_BYTES).toBeLessThan(SHOW_MAX_BYTES);
+  expect(SHOW_HTML_MAX_BYTES).toBeGreaterThan(SHOW_MAX_BYTES);
 });
 
 /* The refusal is read by a model that can fix the page, so it has to say what
  * to do about it. "too large" on its own gets the same file pushed again. */
 test("the refusal names the cap, the reason, and that nothing was shown", () => {
-  const msg = tooLargeMessage("html", 3 * 1024 * 1024);
-  expect(msg).toContain("3072KB");
-  expect(msg).toContain("1024KB");
+  const msg = tooLargeMessage("html", 100 * 1024 * 1024 + 1);
+  expect(msg).toContain("104857601 bytes");
+  expect(msg).toContain("104857600 bytes, 100MB");
   expect(msg.toLowerCase()).toContain("refusal");
   expect(msg.toLowerCase()).toContain("not a truncation");
   expect(msg, "the agent reading this is the one who can shrink the page")
@@ -222,7 +222,7 @@ test("a document's refusal names its own cap, not the page one", () => {
   const msg = tooLargeMessage("markdown", 5 * 1024 * 1024);
   expect(msg).toContain(String(5 * 1024 * 1024));
   expect(msg).toContain(String(SHOW_MAX_BYTES));
-  expect(msg, "a document was refused against the smaller page cap")
+  expect(msg, "a document was refused against the page cap")
     .not.toContain(String(SHOW_HTML_MAX_BYTES));
 });
 
@@ -230,7 +230,7 @@ test("the caps are exact numbers, not 'about a megabyte'", () => {
   /* Written down here because the app publishes them to the agent and a change
    * to either is a change to what `show` will carry. */
   expect(SHOW_MAX_BYTES).toBe(16 * 1024 * 1024);
-  expect(SHOW_HTML_MAX_BYTES).toBe(1 * 1024 * 1024);
+  expect(SHOW_HTML_MAX_BYTES).toBe(100 * 1024 * 1024);
   expect(capFor("binary"), "a binary download is a document, not a page").toBe(SHOW_MAX_BYTES);
 });
 

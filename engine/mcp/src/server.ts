@@ -279,7 +279,7 @@ const SHOW_DESCRIPTION = [
   '',
   'An .html file becomes a full-screen interactive page: it runs its own scripts, can send data back (cyc.submit) and keep state (cyc.save / cyc.load). Anything fits in one page: a question round, an editable task list, a log viewer, a chart, a step-through. Look at a working example in callyourcode/engine/mcp/examples/ and adapt.',
   '',
-  'Hard limits, all enforced: the page is sandboxed on an opaque origin; it cannot reach the app or engine; alert/confirm/prompt do not exist; https CDNs work, plain http and ws do not; 1MB max or nothing shows; submit bodies 64KB, saved state 256KB; the viewer sets data-cyc-theme="dark|light" on <html>; assume a phone-sized touch screen.',
+  'Hard limits, all enforced: the page is sandboxed on an opaque origin; it cannot reach the app or engine; alert/confirm/prompt do not exist; https CDNs work, plain http and ws do not; 100MB max for HTML or nothing shows; submit bodies 64KB, saved state 256KB; the viewer sets data-cyc-theme="dark|light" on <html>; assume a phone-sized touch screen.',
 ].join('\n')
 
 mcp.setRequestHandler(ListToolsRequestSchema, async () => ({

@@ -85,7 +85,7 @@
  * them, which sections he collapsed. That is a document's worth of his typing
  * and it should not hit a wall.
  *
- * Smaller than the 1MB page cap, because the page itself travels once and this
+ * Smaller than the HTML page cap, because the page itself travels once and this
  * travels on every save, from a phone, sometimes on cell data. 256KB is about
  * eight thousand short annotations, which is more than anyone will type into one
  * card, and it is a quarter of a megabyte on the engine's disk per shown page in

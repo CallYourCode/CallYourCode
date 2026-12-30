@@ -108,8 +108,7 @@ export async function deliverShow(s: ShowSession, reqPath: string): Promise<Show
   const name = real.split("/").pop() ?? real;
   const mime = imageMime(real);
   /* The cap is per KIND, and the kind has to be known before the bytes are
-   * read: an interactive page has a smaller one than a document (show.ts says
-   * why), and reading 2MB to then refuse it is work nobody asked for. Only the
+   * read: only HTML gets the larger budget for embedded photos. Only the
    * extension is consulted here, which is all `html` ever depends on; the
    * content sniff below can still turn `text` into `diff`, and neither of
    * those changes the cap. */

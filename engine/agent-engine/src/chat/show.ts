@@ -164,34 +164,23 @@ export function showFileKind(path: string, content: string): Exclude<ShowKind, "
   return "text";
 }
 
-/* THE CAPS, and why html gets a smaller one.
- *
- * A markdown or diff document is read; an html document is parsed into a live
- * DOM inside an iframe and then RUNS, on a phone, on top of an app that is
- * already holding a chat. The page also travels as one string: the engine
- * stores it, the app fetches it, holds it in JS, and hands it to `srcdoc`,
- * which is another copy. A megabyte of that is already a lot of phone, and a
- * self-contained page that needs more than a megabyte has inlined something
- * (a video, a font family, a photo set) that it should not have.
+/* Self-contained HTML pages can carry inline photo sets. Their larger byte
+ * budget applies only to HTML, which always opens from a card.
  *
  * Both are refusals, never truncation: half an html document is a page that
  * runs wrong rather than a page that is missing its end, and half a diff is a
  * diff that says the wrong thing. */
 export const SHOW_MAX_BYTES = 16 * 1024 * 1024;
-export const SHOW_HTML_MAX_BYTES = 1 * 1024 * 1024;
+export const SHOW_HTML_MAX_BYTES = 100 * 1024 * 1024;
 
 export const capFor = (kind: ShowKind): number =>
   kind === "html" ? SHOW_HTML_MAX_BYTES : SHOW_MAX_BYTES;
 
-/* The refusal a too-large file gets. It names the cap AND why the html one is
- * lower, because the agent reading it is the one who can fix the page, and
- * "too large" on its own invites a retry with the same file. */
+/* Give the agent the exact limit and a way to shrink the page. */
 export function tooLargeMessage(kind: ShowKind, size: number): string {
   const cap = capFor(kind);
-  const kb = (n: number) => `${Math.round(n / 1024)}KB`;
   if (kind === "html") {
-    return `page too large (${kb(size)}, cap ${kb(cap)}). An interactive page is parsed and ` +
-      `run inside the app on a phone, so it gets a smaller cap than a document. Shrink the ` +
+    return `page too large (${size} bytes, cap ${cap} bytes, ${cap / 1024 / 1024}MB). Shrink the ` +
       `inlined assets (data: URIs are a third bigger than the bytes they carry), or show a ` +
       `smaller page. Nothing was shown: this is a refusal, not a truncation.`;
   }
