@@ -55,7 +55,8 @@ import type { PluginDecl } from "../plugins/platform/spec.ts";
 
 import { dataDir, ensureBaseTree, keysFile, stagingUploadsDir } from "../storage/datadir.ts";
 import { repairRunTree } from "../../../shared/runfiles.ts";
-import { makeUploads, type Uploads } from "../chat/uploads.ts";
+import { makeUploads, uploadIdsOf, type Uploads } from "../chat/uploads.ts";
+import { heicSupported } from "../chat/heic.ts";
 import { stagedUploadIds } from "../routes/transfer.ts";
 import { groupingFrom, type Grouping } from "../sessions/tabs.ts";
 import { titleOf } from "../sessions/title.ts";
@@ -482,7 +483,7 @@ export async function wireCore(initial: WireCoreOpts = {}): Promise<WireCore> {
   let VOICE_PUBLIC_URL = "";
   let ENGINE_TABS: Grouping = groupingFrom(undefined);
   /** Everything this engine promises an app it can do (server.ts ENGINE_CAN). */
-  const ENGINE_CAN = ["words", "plugins", "words-around"];
+  const ENGINE_CAN = ["words", "plugins", "words-around", ...(heicSupported() ? ["heic"] : [])];
 
   /* ---- the inline glue server.ts defines inside boot() -------------------
    *
@@ -513,14 +514,8 @@ export async function wireCore(initial: WireCoreOpts = {}): Promise<WireCore> {
   /** Mirrors server.ts referencedUploads: the union a sweep must spare. */
   function referencedUploads(): Set<string> {
     const ids = new Set<string>();
-    const add = (msgs: Iterable<any>) => {
-      for (const m of msgs) {
-        if (m?.upload?.uploadId) ids.add(m.upload.uploadId);
-        for (const u of m?.uploads ?? []) if (u?.uploadId) ids.add(u.uploadId);
-      }
-    };
-    for (const msgs of restoredChats.values()) add(msgs);
-    for (const s of sessions.values()) add(s.chat);
+    for (const msgs of restoredChats.values()) uploadIdsOf(msgs, ids);
+    for (const s of sessions.values()) uploadIdsOf(s.chat, ids);
     return ids;
   }
 

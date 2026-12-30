@@ -1,0 +1,80 @@
+[
+ {
+  "name": "o1.heic",
+  "mime": "image/heic",
+  "kind": "heic",
+  "bytes": 1247,
+  "sha256": "aa09d524f38432bffbcb5749c2b744fcba4690780573362488c841b5afcb73f9",
+  "displayed": [
+   64,
+   48
+  ],
+  "orientation": 1
+ },
+ {
+  "name": "o6.heic",
+  "mime": "image/heic",
+  "kind": "heic",
+  "bytes": 1227,
+  "sha256": "b78482174b3c2091abbc13439a1bcb5c93d6e6220c2bdb04ac2551e064e7b142",
+  "displayed": [
+   48,
+   64
+  ],
+  "orientation": 6
+ },
+ {
+  "name": "o3.heic",
+  "mime": "image/heic",
+  "kind": "heic",
+  "bytes": 1213,
+  "sha256": "71c71deb4fa02310e5579e7ce755bbcbbae62031d914118fa87fa4d274794d22",
+  "displayed": [
+   64,
+   48
+  ],
+  "orientation": 3
+ },
+ {
+  "name": "o5.heic",
+  "mime": "image/heic",
+  "kind": "heic",
+  "bytes": 1262,
+  "sha256": "688b5daf04aff8df2fe3fd363cec889c4ef283aab4b248cf864440ec4837dc76",
+  "displayed": [
+   48,
+   64
+  ],
+  "orientation": 5
+ },
+ {
+  "name": "huge-flat.heic",
+  "mime": "image/heic",
+  "kind": "heic",
+  "bytes": 18520,
+  "sha256": "1997023e0a8904a38acd1b36a6fabb0553145823543d6481dc9706305a1be34e",
+  "displayed": [
+   10000,
+   8000
+  ],
+  "orientation": 1
+ },
+ {
+  "name": "truncated.heic",
+  "mime": "image/heic",
+  "kind": "invalid",
+  "bytes": 613,
+  "sha256": "f4a44f9b0270dcb2b131273c15ca47461dab745f90a0470d06e20f7dd4ac72c5",
+  "displayed": null,
+  "orientation": null
+ },
+ {
+  "name": "not-heif.heic",
+  "mime": "image/heic",
+  "kind": "invalid",
+  "bytes": 1032,
+  "sha256": "a9c8a46924afca4e56d7d0dc843f8d78c0e821bbdaa0e303b2607fa55aa7d799",
+  "displayed": null,
+  "orientation": null
+ }
+]

@@ -49,6 +49,7 @@ import { handleAnnounce, setLiveBindGuard } from "../terminal/hook-announce.ts";
 import { liveBindGuard } from "../sessions/foreign-guard.ts";
 import { searchableText } from "../chat/chatmsg.ts";
 import { makeUploads, uploadIdsOf } from "../chat/uploads.ts";
+import { heicSupported } from "../chat/heic.ts";
 import { initClips } from "../chat/clips.ts";
 import { initReadState } from "../sessions/readstate.ts";
 import { initContextCache, claudeTitleOf } from "../sessions/context-cache.ts";
@@ -796,8 +797,11 @@ initAttach({
  *  `{t:"plugins"}` frame and answer /plugin/<id>/* routes. Additive, per the
  *  CONTRACT.md back-compat rule -- an old app ignores an unknown capability.
  *  "words-around" says an empty-body voice note may carry its reply quote and
- *  caption as `around`, and the words this engine reads go between them. */
-const ENGINE_CAN = ["words", "plugins", "words-around"];
+ *  caption as `around`, and the words this engine reads go between them.
+ *  "heic" says this engine converts a HEIC photo itself (chat/heic.ts): an app
+ *  that sees it uploads the original untouched; one that does not (an engine
+ *  deployed without the converter's packages) keeps converting in the browser. */
+const ENGINE_CAN = ["words", "plugins", "words-around", ...(heicSupported() ? ["heic"] : [])];
 
 /* THE PLUGINS THIS ENGINE LOADED, and their wire declarations, computed once at
  * start-up from the same list in the same statement (the sessionsFrame rule:

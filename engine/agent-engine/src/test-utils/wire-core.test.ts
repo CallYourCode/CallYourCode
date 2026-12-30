@@ -24,6 +24,7 @@ import { until } from "./wait.ts";
 import { clients } from "../transport/wire.ts";
 import { ASK_POLL_MS, asks } from "../chat/asks.ts";
 import { onUtterance } from "../chat/deliver.ts";
+import { heicSupported } from "../chat/heic.ts";
 
 /** manualClock()'s own default epoch, spelled once so the clock assertions
  *  read as arithmetic rather than as magic numbers. */
@@ -81,7 +82,8 @@ test("it boots with no engine process, no Bun.serve and no listening port", asyn
   expect(core!.pluginDecls.length).toBeGreaterThan(0);
   const c = core!.client();
   core!.hello(c);
-  expect(c.last("can")!.list).toEqual(["words", "plugins", "words-around"]);
+  expect(c.last("can")!.list).toEqual(["words", "plugins", "words-around",
+    ...(heicSupported() ? ["heic"] : [])]);
   expect(c.last("plugins")!.list).toHaveLength(core!.pluginDecls.length);
   expect(c.last("host")).toMatchObject({ user: "seam-user", host: "seam-host" });
   expect(c.last("sessions")!.list).toHaveLength(1);

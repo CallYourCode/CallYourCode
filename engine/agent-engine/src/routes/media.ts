@@ -14,6 +14,7 @@ import { FILE_MODE, mkdirPrivate, mkdirPrivateSync, writePrivate } from "../../.
 import { docDirsOf, photoDirFor, photoOf, photoRecOf, sessions, setPhotoRec, thumbDirFor, type PhotoRec } from "../sessions/session-state.ts";
 import { broadcastSessions } from "../sessions/sessions-frame.ts";
 import { UPLOAD_MAX, isRecordedByCaller } from "../chat/uploads.ts";
+import { convertHeic, heicMime, heicSupported, heicViewName, isHeicUpload } from "../chat/heic.ts";
 import { chmod, unlink } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -139,6 +140,56 @@ export async function mediaRoutes(ctx: RoutesCtx, req: Request, url: URL, path: 
       await unlink(stored).catch(() => {});
       ctx.uploads.holding.delete(uploadId);
       return json({ error: "empty body" }, 400);
+    }
+    /* A HEIC IS KEPT AS IT CAME AND SHOWN AS A JPEG (chat/heic.ts). The
+     * original stays at `stored`, byte for byte; the JPEG is a second upload
+     * of its own (its own id, its own file, minted and held exactly like the
+     * first), and the reply IS the JPEG's record, with the original named
+     * under it. So everything downstream of this reply -- the bubble, every
+     * older app, the chat log, the agent's `[attached image: ...]` -- sees a
+     * JPEG, and the HEIC is still there for the sender to have back. A photo
+     * that cannot be converted is not stored at all and the reply says why
+     * (415, the fronted refusal the app shows on the bubble), so no undecodable
+     * HEIC is ever handed to an agent or quietly left out of a message. */
+    if (isHeicUpload(mime, name) && heicSupported()) {
+      const viewId = crypto.randomUUID();
+      const viewName = heicViewName(name);
+      const viewStored = `${ctx.uploads.dir}${viewId}-${viewName}`;
+      ctx.uploads.holding.add(viewId);
+      const conv = await convertHeic(stored, viewStored);
+      if (!conv.ok) {
+        await unlink(stored).catch(() => {});
+        await unlink(viewStored).catch(() => {});
+        ctx.uploads.holding.delete(uploadId);
+        ctx.uploads.holding.delete(viewId);
+        ctx.log("upload.heic-refused", { uploadId, bytes: size, ms: conv.ms, waitedMs: conv.waitedMs,
+          error: conv.error, status: 415,
+          why: "the HEIC could not be converted to a JPEG, so neither file is kept and the sender is told" });
+        return json({ error: conv.error }, 415);
+      }
+      ctx.uploads.minted.add(uploadId);
+      ctx.uploads.minted.add(viewId);
+      ctx.log("upload.heic-converted", { uploadId, viewId, bytes: size, jpegBytes: conv.bytes,
+        width: conv.width, height: conv.height, ms: conv.ms, waitedMs: conv.waitedMs,
+        decodeMs: conv.decodeMs, encodeMs: conv.encodeMs });
+      const trimmedHeic = ctx.uploads.trimUploads("upload").catch(() => {});
+      if (!recorded) {
+        void trimmedHeic.then(() => {
+          ctx.uploads.holding.delete(uploadId);
+          ctx.uploads.holding.delete(viewId);
+        });
+      }
+      return json({
+        uploadId: viewId,
+        name: viewName,
+        mime: "image/jpeg",
+        size: conv.bytes,
+        path: viewStored,
+        image: true,
+        width: conv.width,
+        height: conv.height,
+        original: { uploadId, name, mime: heicMime(mime, name), size, path: stored },
+      });
     }
     ctx.uploads.minted.add(uploadId);
     // after the write, and not awaited: the answer is what the page is waiting on

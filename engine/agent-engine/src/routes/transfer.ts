@@ -343,19 +343,21 @@ async function finishTransfer(ctx: RoutesCtx, id: string, server: import("bun").
     // A record that cannot be written keeps the in-memory hold (until this
     // process exits) rather than leaving the file unheld.
     if (meta.kind === "upload") {
-      let uploadId = "";
+      // the upload, and a converted HEIC's stored original beside its JPEG
+      const held: string[] = [];
       try {
         const j = JSON.parse(new TextDecoder().decode(bodyBytes));
-        if (typeof j?.uploadId === "string") uploadId = j.uploadId;
+        if (typeof j?.uploadId === "string") held.push(j.uploadId);
+        if (typeof j?.original?.uploadId === "string") held.push(j.original.uploadId);
       } catch { /* not the /upload reply shape: nothing to hold */ }
-      if (uploadId) {
+      if (held.length) {
         try {
           const ids = await readStaged(id);
-          if (!ids.includes(uploadId)) ids.push(uploadId);
+          for (const u of held) if (!ids.includes(u)) ids.push(u);
           await writeAtomicPrivate(stagedPath(id), JSON.stringify(ids));
-          ctx.uploads.holding.delete(uploadId);
+          for (const u of held) ctx.uploads.holding.delete(u);
         } catch (e) {
-          ctx.log("transfer.finish.hold-unrecorded", { id, uploadId, err: String(e),
+          ctx.log("transfer.finish.hold-unrecorded", { id, uploadId: held.join(","), err: String(e),
             why: "staged.json could not be written; the upload stays held in memory until restart" });
         }
       }

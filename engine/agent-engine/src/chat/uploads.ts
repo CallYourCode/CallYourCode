@@ -18,7 +18,7 @@ import { readdir, rename, stat, unlink } from "node:fs/promises";
 import { mkdirPrivate } from "../../../shared/runfiles.ts";
 import { agentUploadsDir } from "../storage/datadir.ts";
 import { rootOf, resolveInRoot } from "../storage/files.ts";
-import { attachmentsOf, type ChatMsg, type UploadRec } from "./chatmsg.ts";
+import { attachmentsOf, uploadBlobIds, type ChatMsg, type UploadRec } from "./chatmsg.ts";
 
 /* The attachment ceiling: 2 GiB, the owner's call (2026-12-12, raised from the
  * 1 GiB of 2026-11-07, itself raised after a 120000794-byte phone video was
@@ -192,6 +192,27 @@ export async function makeUploads(deps: UploadsDeps): Promise<Uploads> {
     for (const u of claimed) {
       const path = await ownedUploadPath(u.uploadId);
       if (path) {
+        /* A converted HEIC's original is rebound the same way: its path is
+         * ours or it is not there. One we minted whose file is gone fails the
+         * message like its JPEG would; one we never minted is a forge and is
+         * dropped from the record (the JPEG it rides on is still ours). */
+        const o = u.original;
+        if (o && typeof o === "object") {
+          const opath = typeof o.uploadId === "string" ? await ownedUploadPath(o.uploadId) : null;
+          if (opath) {
+            ups.push({ ...u, path, original: { ...o, path: opath } });
+            continue;
+          }
+          if (typeof o.uploadId === "string" && minted.has(o.uploadId)) {
+            missing.push(o.name || u.name || o.uploadId);
+            continue;
+          }
+          deps.log("utterance.attach-original-dropped", { cid, upload: u.uploadId, original: o.uploadId,
+            why: "no engine upload record for the original's uploadId; the record keeps its own file only" });
+          const { original: _forged, ...rest } = u;
+          ups.push({ ...rest, path });
+          continue;
+        }
         ups.push({ ...u, path });
         continue;
       }
@@ -209,7 +230,9 @@ export async function makeUploads(deps: UploadsDeps): Promise<Uploads> {
     if (!ups.length) return;
     const aid = deps.agentIdFor(sessionId);
     const destDir = agentUploadsDir(aid);
-    for (const u of ups) {
+    // a converted HEIC's original moves home with its JPEG
+    const files = ups.flatMap((u) => u.original ? [u, u.original] : [u]);
+    for (const u of files) {
       if (!u.path || !u.path.startsWith(dir)) continue; // already adopted, or not ours
       const name = u.path.slice(u.path.lastIndexOf("/") + 1);
       const dest = join(destDir, name);
@@ -307,7 +330,7 @@ export async function makeUploads(deps: UploadsDeps): Promise<Uploads> {
  *  caller building referencedIds() cannot drift from attachmentsOf. */
 export function uploadIdsOf(msgs: Iterable<ChatMsg>, into = new Set<string>()): Set<string> {
   for (const m of msgs) {
-    for (const u of attachmentsOf(m)) if (u.uploadId) into.add(u.uploadId);
+    for (const u of attachmentsOf(m)) for (const id of uploadBlobIds(u)) into.add(id);
     if (m.upload?.uploadId) into.add(m.upload.uploadId);
   }
   return into;

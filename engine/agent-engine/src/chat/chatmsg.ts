@@ -35,7 +35,30 @@ export type UploadRec = {
    * put the words in, which is the only place in this file allowed to. */
   at?: number;
   textLen?: number;
+  /* THE FILE AS IT WAS SENT, when what is shown is not it: a HEIC photo is
+   * stored byte for byte as it came, and the record itself (uploadId, name,
+   * path) is the JPEG this engine made of it (chat/heic.ts), because that is
+   * what every bubble paints, every older app understands and the agent can
+   * open. `original` names the stored HEIC so the sender can still have it
+   * back, metadata and all. Its path is this engine's, rebound like the
+   * record's own (uploads.ts bindOwnedUploads), never the client's. Absent on
+   * every other upload. */
+  original?: UploadOriginal;
 };
+
+export type UploadOriginal = { uploadId: string; name: string; mime: string; size: number; path: string };
+
+/** Every stored file one attachment holds: its own, and its original when it
+ *  has one. The readers that keep files alive (the trim's reference set, the
+ *  blob index) go through here, so an original is never debris while the
+ *  message that shows its JPEG still exists. */
+export function uploadBlobIds(u: UploadRec): string[] {
+  const ids: string[] = [];
+  if (u.uploadId) ids.push(u.uploadId);
+  const o = u.original;
+  if (o && typeof o === "object" && typeof o.uploadId === "string" && o.uploadId) ids.push(o.uploadId);
+  return ids;
+}
 
 /* Seconds from a client, or nothing.
  *

@@ -24,7 +24,7 @@ import { ChatStore, newChatId } from "../chat/chatstore.ts";
 import { loadAgentMetas, saveAgentMeta, mintAgentId, type AgentMeta } from "../runtime/agentmeta.ts";
 import { isHarnessSessionId } from "../runtime/ids.ts";
 import { parseOrder } from "../chat/order.ts";
-import { attachmentsOf, type ChatMsg } from "../chat/chatmsg.ts";
+import { attachmentsOf, uploadBlobIds, type ChatMsg } from "../chat/chatmsg.ts";
 import { ensureSeqs } from "../chat/chatlog.ts";
 import { bumpRowsGen } from "../chat/wirecache.ts";
 import { dropDeliveredReceiptRows } from "../chat/migrate-from-rows.ts";
@@ -407,7 +407,7 @@ export function indexMsgBlobs(agentId: string, m: ChatMsg): void {
   /* an adopted upload is still one this engine minted: the minted set is what
    * turns "file gone" into an honest refusal rather than a silent forge-drop */
   for (const u of attachmentsOf(m)) {
-    if (u.uploadId) { blobOwner.set(u.uploadId, agentId); deps?.noteMinted(u.uploadId); }
+    for (const id of uploadBlobIds(u)) { blobOwner.set(id, agentId); deps?.noteMinted(id); }
   }
   if (m.upload?.uploadId) { blobOwner.set(m.upload.uploadId, agentId); deps?.noteMinted(m.upload.uploadId); }
 }

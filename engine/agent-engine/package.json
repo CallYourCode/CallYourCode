@@ -11,6 +11,8 @@
     "pair-key": "bun run src/security/pairkey.ts"
   },
   "dependencies": {
+    "jpeg-js": "0.4.4",
+    "libheif-js": "1.19.8",
     "qrcode-terminal": "^0.12.0",
     "web-push": "^3.6.7"
   },

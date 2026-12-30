@@ -11,5 +11,5 @@
     "types": ["bun-types"],
     "lib": ["esnext", "dom"]
   },
-  "files": ["src/bun-shims.d.ts", "src/runtime/server.ts"]
+  "files": ["src/bun-shims.d.ts", "src/libheif-js.d.ts", "src/runtime/server.ts", "src/chat/heic-worker.ts"]
 }

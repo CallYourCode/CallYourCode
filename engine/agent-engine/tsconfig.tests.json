@@ -42,6 +42,7 @@
   "include": [
     "src/bun-shims.d.ts",
     "src/qrcode-terminal.d.ts",
+    "src/libheif-js.d.ts",
     "src/**/*.test.ts",
     "src/e2e/**/*.ts",
     "src/test-utils/**/*.ts",
