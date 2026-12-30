@@ -43,6 +43,9 @@ vi.mock('@/features/composer/localUploadUrls', () => ({
   engineCopyReady: (key: string, src: string): void => {
     shared.copies.push(`${key} => ${src}`);
   },
+  noEngineCopy: (key: string): void => {
+    shared.copies.push(`${key} => none`);
+  },
   settleLocalUpload: (id: string): void => {
     shared.settled.push(id);
   },
@@ -1172,6 +1175,8 @@ describe('HEIC with no converter anywhere', () => {
     expect(m.sendGone).toBeUndefined();
     expect(transfers.enqueue).not.toHaveBeenCalled();
     expect(intents.get(m.cid!)).toBeUndefined();
+    // its album tile, which cannot paint the HEIC here, is told no JPEG is coming
+    expect(shared.copies).toEqual(['k-h => none']);
   });
 
   test('an engine that said it does not convert HEIC: the send fails at once, saying to update it or send a JPEG', async () => {

@@ -11,6 +11,7 @@ import {
   aliasLocalUpload,
   engineCopyReady,
   localUploadFile,
+  noEngineCopy,
   localUploadUrl,
   rememberLocalUpload,
   settleLocalUpload
@@ -381,6 +382,9 @@ export function sendAttachments(sessionId: string, opts: AttachSendOpts): string
         holdPreview(f.key, jpeg, isImage(jpeg.type));
       }
     } catch (e) {
+      // Nothing was sent, so no engine will make a JPEG of these: a tile that
+      // cannot paint the HEIC here says so instead of waiting for one.
+      for (const f of opts.files) if (isHeic(f.file)) noEngineCopy(f.key);
       failAttach(
         intentPayload,
         e instanceof HeicUnconvertible
