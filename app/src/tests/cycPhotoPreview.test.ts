@@ -18,6 +18,7 @@ import {setTunnelSrc} from '../features/media/mediaBox';
 import {
   abandonLocalUpload,
   engineCopyReady,
+  noEngineCopy,
   pendingLocalSrc,
   rememberLocalUpload,
   localUploadUrl,
@@ -270,6 +271,27 @@ describe('chat photos', () => {
       expect(img.parentElement!.querySelector('.cyc-media-gone-undecodable')).toBeTruthy()
     );
     expect(__localUploadStats().waiting).toBe(0);
+  });
+  test('a refused pending HEIC (no engine copy coming) says it cannot be shown, also when painted after the refusal', async () => {
+    (globalThis as any).createImageBitmap = vi.fn(async () => {
+      throw new DOMException('cannot decode', 'InvalidStateError');
+    });
+    rememberLocalUpload('key-r415', new File(['h'], 'PANO.HEIC', {type: 'image/heic'}), {pending: true});
+    const before = box();
+    setTunnelSrc(before, localUploadUrl('key-r415')!, {w: 320, h: 320, fit: 'cover'});
+    await vi.waitFor(() => expect(__localUploadStats().waiting).toBe(1));
+    noEngineCopy('key-r415'); // the engine refused it (415)
+    await vi.waitFor(() =>
+      expect(before.parentElement!.querySelector('.cyc-media-gone-undecodable')).toBeTruthy()
+    );
+    // the failed bubble's row rebuilt: a fresh tile does not start a wait nobody ends
+    const after = box();
+    setTunnelSrc(after, localUploadUrl('key-r415')!, {w: 320, h: 320, fit: 'cover'});
+    await vi.waitFor(() =>
+      expect(after.parentElement!.querySelector('.cyc-media-gone-undecodable')).toBeTruthy()
+    );
+    expect(__localUploadStats().waiting).toBe(0);
+    settleLocalUpload('key-r415');
   });
   // After a reload a pending album paints before its files are read back from
   // the vault, and a reused row is never repainted by later renders: the tile

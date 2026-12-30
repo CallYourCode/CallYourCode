@@ -8,6 +8,7 @@ import {PutWindow} from './putWindow';
 import {KIND_CAP, overCap, tooLargeCopy} from './caps';
 import {EngineOffline} from '../contract';
 import {putImage} from '../../features/media/imageCache';
+import {noEngineCopy} from '../../features/composer/localUploadUrls';
 import * as drain from '../sync/drain';
 import * as sync from '../sync';
 import {connOf, notifyNow, sessions} from '../store/registry';
@@ -927,6 +928,8 @@ function finishGone(row: TransferRow, why: string, refused?: string): void {
     notifyNow();
   }
   cyclog('transfer.gone', {key: row.key, owner, session: row.sessionId, why});
+  // No engine copy of this file is coming: a tile waiting for one stops.
+  if (row.kind === 'upload') noEngineCopy(row.key);
   // Every terminal outcome kicks the owner's drain: done through the result
   // handlers above, gone here through fail, so the sends queued behind this
   // one go on at once instead of waiting for an unrelated edge.
@@ -942,6 +945,7 @@ function finishGone(row: TransferRow, why: string, refused?: string): void {
       clearBackoff(r.key);
       r.state = 'gone';
       rows.put(r);
+      if (r.kind === 'upload') noEngineCopy(r.key);
       void clipVault.release(
         r.blobKey,
         'a sibling attachment of the same message was refused',

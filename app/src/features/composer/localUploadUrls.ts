@@ -69,23 +69,28 @@ export function abandonLocalUpload(uploadId: string, instead?: string): void {
 // that file's own upload finished, long before the whole album's wire goes),
 // rather than saying the photo cannot be shown. By transfer key; cleared when
 // the send lets go of the key, which also ends any wait (answer undefined).
-const copies = new Map<string, string>();
+// The answer per key: the copy's src, or null once it is known none is coming.
+const copies = new Map<string, string | null>();
 const copyWaiting = new Map<string, Waiter>();
+function answerCopy(transferKey: string, src?: string): void {
+  const w = copyWaiting.get(transferKey);
+  if (!w) return;
+  copyWaiting.delete(transferKey);
+  w.resolve(src);
+}
 export function engineCopyReady(transferKey: string, src: string): void {
   copies.set(transferKey, src);
-  const w = copyWaiting.get(transferKey);
-  if (w) {
-    copyWaiting.delete(transferKey);
-    w.resolve(src);
-  }
+  answerCopy(transferKey, src);
+}
+// No engine copy is coming for this key (its file was refused): its tile stops
+// waiting and says the photo cannot be shown, and so does one painted later.
+export function noEngineCopy(transferKey: string): void {
+  copies.set(transferKey, null);
+  answerCopy(transferKey);
 }
 function endCopyWait(transferKey: string): void {
   copies.delete(transferKey);
-  const w = copyWaiting.get(transferKey);
-  if (w) {
-    copyWaiting.delete(transferKey);
-    w.resolve(undefined);
-  }
+  answerCopy(transferKey);
 }
 // The wait for the engine's copy of the pending file behind `objectUrl`, or
 // null when that URL is not a pending file's.
@@ -95,8 +100,7 @@ export function whenEngineCopy(objectUrl: string): Promise<string | undefined> |
     if (e.pending && e.objectUrl === objectUrl) key = id;
   }
   if (!key) return null;
-  const ready = copies.get(key);
-  if (ready) return Promise.resolve(ready);
+  if (copies.has(key)) return Promise.resolve(copies.get(key) ?? undefined);
   let w = copyWaiting.get(key);
   if (!w) {
     let resolve!: (a?: LocalUploadAnswer) => void;

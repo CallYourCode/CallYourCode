@@ -31,6 +31,9 @@ vi.mock('../features/media/imageCache', () => ({
   cachedImageUrl: vi.fn(async () => null)
 }));
 
+// An album tile waiting for an engine copy of a refused file is let go.
+vi.mock('../features/composer/localUploadUrls', () => ({noEngineCopy: vi.fn()}));
+
 // The intent drain is proven on its own; here only that a definitive refusal
 // of a row fails the owning intent (drain.fail) is recorded.
 const outboxFailed: string[] = [];
@@ -43,6 +46,7 @@ vi.mock('../engine/sync/drain', () => ({
 
 import * as clipVault from '../audio/clipVault';
 import {putImage} from '../features/media/imageCache';
+import {noEngineCopy} from '../features/composer/localUploadUrls';
 import * as rows from '../engine/transfers/rows';
 import type {TransferRow} from '../engine/transfers/rows';
 import {conns, sessions, type Conn} from '../engine/store/registry';
@@ -513,6 +517,8 @@ describe('transfer worker', () => {
     seed(row({key: 'k415', blobKey: 'k415', kind: 'upload', ownerCid: 'o415', mime: 'image/heic'}));
     await flush();
     const said = 'the HEIC photo is 10000 x 8000 (80 MP), over the 50 MP this engine converts';
+    // its album tile, waiting for an engine copy that will never come, is let go
+    expect(noEngineCopy).toHaveBeenCalledWith('k415');
     expect(store.get('k415')!.state).toBe('gone');
     expect(store.get('k415')!.refused).toBe(said);
     expect(m).toMatchObject({status: 'failed', sendGone: true, failReason: said});
