@@ -217,6 +217,11 @@ export type CycUpload = {
 
   width?: number;
   height?: number;
+
+  // A HEIC the engine converted: this record is the JPEG it made (what is
+  // shown and what the agent gets) and `original` is the HEIC as it was sent,
+  // kept byte for byte on the engine (the viewer's download).
+  original?: {uploadId: string; name: string; mime: string; size: number; path?: string};
 };
 
 export type EngineChatMessage = {

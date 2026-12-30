@@ -9,7 +9,7 @@ vi.hoisted(() => {
 const {heic2anyDefault} = vi.hoisted(() => ({heic2anyDefault: vi.fn()}));
 vi.mock('heic2any', () => ({default: heic2anyDefault}));
 
-import {heicToJpegForUpload, isHeic} from '../features/media/heic';
+import {heicToJpegForUpload, heicType, isHeic, isHeicType, typedHeic} from '../features/media/heic';
 import {
   createComposerBlocks,
   type ComposerBlocksDeps
@@ -42,6 +42,23 @@ describe('HEIC upload boundary', () => {
     expect(isHeic(file('camera.heif'))).toBe(true);
     expect(isHeic(file('camera.jpg', 'image/jpeg'))).toBe(false);
     expect(isHeic(file('camera.heic', 'image/jpeg'))).toBe(false);
+  });
+
+  test('a HEIC is typed from its name when its type was dropped, and nothing else is retyped', () => {
+    const bare = file('IMG_1.HEIC');
+    const typed = typedHeic(bare);
+    expect(typed.type).toBe('image/heic');
+    expect(typed.name).toBe('IMG_1.HEIC');
+    expect(typed.size).toBe(bare.size);
+    expect(heicType(file('x.heif'))).toBe('image/heif');
+    expect(heicType(file('x', 'image/heic-sequence'))).toBe('image/heic-sequence');
+    const own = file('x.heic', 'image/heif');
+    expect(typedHeic(own)).toBe(own);
+    const jpg = file('x.jpg', 'image/jpeg');
+    expect(typedHeic(jpg)).toBe(jpg);
+    expect(isHeicType('image/HEIC')).toBe(true);
+    expect(isHeicType('image/heif-sequence')).toBe(true);
+    expect(isHeicType('image/jpeg')).toBe(false);
   });
 
   test('does not enter the decoder boundary for a non-HEIC upload', async () => {

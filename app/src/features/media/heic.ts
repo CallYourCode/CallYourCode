@@ -20,6 +20,25 @@ export function isHeic(file: File): boolean {
   return /\.(heic|heif)$/i.test(file.name || '');
 }
 
+// The type a HEIC/HEIF is sent as: its own when it has one, else by its name (a
+// picker or clipboard that drops the type hands over a bare `.heic`).
+export function heicType(file: File): string {
+  const type = (file.type || '').toLowerCase();
+  if (type.startsWith('image/hei')) return type;
+  return /\.heif$/i.test(file.name || '') ? 'image/heif' : 'image/heic';
+}
+
+// A HEIC whose type was dropped, typed again from its name (the same bytes, no
+// copy), so every later step (the chip, the album, the transfer) sees an image.
+export function typedHeic(file: File): File {
+  if (!isHeic(file) || file.type) return file;
+  return new File([file], file.name, {type: heicType(file), lastModified: file.lastModified});
+}
+
+export function isHeicType(mime: string): boolean {
+  return /^image\/hei[cf](-sequence)?$/i.test(mime || '');
+}
+
 function jpegName(name: string): string {
   const base = (name || 'image').replace(/\.(heic|heif)$/i, '');
   return `${base || 'image'}.jpg`;

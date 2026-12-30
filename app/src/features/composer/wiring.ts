@@ -649,6 +649,10 @@ export function createComposerWiring(deps: ComposerWiringDeps) {
       return dropOnSent(sent, owner, sentDraft);
     },
     onJumpToReply: (r) => deps.jumpToReply(r),
+    engineTakesHeic: () => {
+      const s = active();
+      return !!s && engine.engineCan(s.id, 'heic');
+    },
 
     onAttach: async (files, compose, replyTo) => {
       const owner = vaultBridge.draftOwner();

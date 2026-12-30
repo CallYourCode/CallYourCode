@@ -58,6 +58,9 @@ type ComposerOptions = {
   ) => void | SendSettled | Promise<void | SendSettled>;
 
   onStage?: (file: File, onProgress: (ratio: number) => void) => Promise<unknown>;
+  // The open chat's engine converts HEIC itself (its `can` list says "heic"):
+  // a staged HEIC stays the original, uploaded as it is.
+  engineTakesHeic?: () => boolean;
   onVoiceStart?: () => void;
 
   onVoiceEnd?: (how: 'release' | 'interrupted') => void;
@@ -121,6 +124,7 @@ export function createComposer({
   onJumpToReply,
   onAttach,
   onStage,
+  engineTakesHeic,
   onVoiceStart,
   onVoiceEnd,
   onLiveSend,
@@ -299,6 +303,7 @@ export function createComposer({
     setEmpty: () => field.setEmpty(),
     applyPlaceholder: (text) => field.applyPlaceholder(text),
     onStage,
+    engineTakesHeic,
     onJumpToReply
   });
   const {

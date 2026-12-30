@@ -14,14 +14,14 @@ import {
   rememberLocalUpload,
   settleLocalUpload
 } from '@/features/composer/localUploadUrls';
-import {heicToJpegForUpload, isHeic} from '@/features/media/heic';
+import {heicToJpegForUpload, heicType, isHeic, isHeicType} from '@/features/media/heic';
 import type {CycReplyTo} from '../../types';
 import type {CycUpload} from '../contract';
 import type {CycEngineMessage} from './types';
 import {notifyNow, sessions} from './registry';
 import {uploadUrl} from './urls';
 import {stampRowId} from './rows/core';
-import {discardSend, findByCid, quoteForWire, writeAndArm} from './sends';
+import {discardSend, engineCan, findByCid, quoteForWire, writeAndArm} from './sends';
 
 // File and image attachments over the resumable transfer queue (Lane A).
 //
@@ -206,6 +206,23 @@ export function sendAttachments(sessionId: string, opts: AttachSendOpts): string
     return '';
   }
   const cid = newCid();
+  // HEIC, decided here against the engine this send goes to. One that converts
+  // HEIC itself (`can` says "heic") gets every original untouched, typed as
+  // HEIC: no decode, no canvas, no JPEG made on this device; its finish answers
+  // with the JPEG it made and the original under it (checked in wireFromRows).
+  // Any other engine (an old one, or one whose `can` is not in yet) gets the
+  // JPEG made here, as it always has (normalizeThenSend below).
+  const heics = opts.files.filter((f) => isHeic(f.file));
+  const heicOriginals = heics.length > 0 && engineCan(sessionId, 'heic');
+  if (heicOriginals) {
+    for (const f of heics) f.mime = heicType(f.file);
+    cyclog('attach.heic-originals', {
+      cid,
+      session: sessionId,
+      files: heics.length,
+      why: 'this engine converts HEIC itself: the originals go as they are, nothing is decoded here'
+    });
+  }
   const clean = opts.text.trim();
   const excerpt = (opts.replyTo?.text ?? '').trim();
   const body = opts.wireText.trim();
@@ -310,13 +327,16 @@ export function sendAttachments(sessionId: string, opts: AttachSendOpts): string
     drain.kick(s.engineKey);
   };
 
-  // The unbypassable HEIC guard. The composer's stage-time conversion is a
-  // fast-preview optimization; any staging path that skips it (the composer
-  // vault restore rebuilding attach blocks on reload, or any future entry)
-  // reaches this chokepoint carrying raw HEIC. Normalize every HEIC/HEIF file
-  // to JPEG BEFORE its bytes are parked and the intent names it, so no staging
-  // path can ship raw HEIC. An already converted JPEG (the stage-time path) is
-  // a no-op here. A decode failure fails the whole send loudly -- the bubble
+  // The unbypassable HEIC guard, for an engine that does NOT convert HEIC
+  // itself (one that does gets the originals, above). The composer's
+  // stage-time conversion is a fast-preview optimization; any staging path
+  // that skips it (the composer vault restore rebuilding attach blocks on
+  // reload, a photo staged while the chat's engine said "heic" and sent after
+  // it stopped saying so, or any future entry) reaches this chokepoint
+  // carrying raw HEIC. Normalize every HEIC/HEIF file to JPEG BEFORE its bytes
+  // are parked and the intent names it, so no staging path can ship raw HEIC
+  // to such an engine. An already converted JPEG (the stage-time path) is a
+  // no-op here. A decode failure fails the whole send loudly -- the bubble
   // goes failed with a retry that re-runs the conversion -- rather than parking
   // undecodable bytes.
   async function normalizeThenSend(): Promise<void> {
@@ -345,7 +365,7 @@ export function sendAttachments(sessionId: string, opts: AttachSendOpts): string
     commit();
   }
 
-  if (opts.files.some((f) => isHeic(f.file))) {
+  if (heics.length && !heicOriginals) {
     heicRetries.set(cid, () => void normalizeThenSend());
     void normalizeThenSend();
     return msg.id;
@@ -478,10 +498,15 @@ function wireFromRows(payload: SendPayload, rows: TransferRow[]): SendPayload | 
   // so the bubble's <img> src does not change across the swap (a second
   // minted URL forced a reload). Minting is the fallback for a preview whose
   // key entry was evicted while its File is still at hand.
+  // Not for a HEIC the engine converted: its uploadId is the engine's JPEG,
+  // which this device does not hold (the local file is the HEIC, which a
+  // browser that cannot decode HEIC would paint as a broken picture). That
+  // picture comes from the engine, through the bounded preview path.
   for (const k of keys) {
     const f = previews.get(k);
     const id = idOf.get(k);
-    if (id && meta[k]?.image && !aliasLocalUpload(k, id) && f) rememberLocalUpload(id, f);
+    const converted = !!results.get(k)?.original;
+    if (id && meta[k]?.image && !converted && !aliasLocalUpload(k, id) && f) rememberLocalUpload(id, f);
     dropPreview(k);
   }
 
@@ -649,6 +674,25 @@ drain.registerExecutor('send-files', async (intent: Intent): Promise<DrainOutcom
   if (moving) {
     transfers.wake();
     return 'waiting';
+  }
+  // A HEIC sent as its original must come back converted: the JPEG the engine
+  // made, with the original under it. An engine that took the bytes without
+  // converting them (replaced by an older one between the press and the
+  // finish) would hand the agent a file it cannot open, so nothing is sent and
+  // the bubble says why; attached again, the photo is converted here first.
+  const unconverted = keys.filter((k) => {
+    if (!isHeicType(meta[k]?.mime ?? '')) return false;
+    const res = rows.find((r) => r.key === k)?.result as CycUpload | undefined;
+    return !(res?.original && res.mime === 'image/jpeg');
+  });
+  if (unconverted.length) {
+    const names = unconverted.map((k) => meta[k]?.name || 'a photo').join(', ');
+    return failAttach(
+      payload,
+      `${names} reached an engine that does not convert HEIC, so nothing was sent; ` +
+        `remove ${unconverted.length > 1 ? 'them' : 'it'} and attach again`,
+      true
+    );
   }
   const named = wireFromRows(payload, rows);
   if (!named)

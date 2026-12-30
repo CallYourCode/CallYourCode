@@ -57,7 +57,10 @@ export function createMediaViewers(deps: MediaViewersDeps) {
         key: i.key,
         url: s ? engine.uploadUrl(s.id, refId) : i.url,
         name: i.name,
-        local: () => localUploadUrl(refId)
+        local: () => localUploadUrl(refId),
+        ...(s && i.original
+          ? {save: {url: engine.uploadUrl(s.id, i.original.refId), name: i.original.name}}
+          : {})
       };
     }
     return {

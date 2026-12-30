@@ -84,6 +84,9 @@ function refusalCopy(
   }
   if (row.kind !== 'upload') return undefined;
   if (status === 422) return 'the file arrived damaged (checksum mismatch)';
+  // A HEIC the engine could not convert: its own words (what is wrong with it).
+  const said = (err as StepError | undefined)?.said;
+  if (status === 415 && said) return said;
   return `the engine refused this file (${status ?? 'error'})`;
 }
 
@@ -692,9 +695,9 @@ async function runTransfer(key: string): Promise<void> {
 
 // A finish refusal, thrown so the one catch above routes it. `fronted` marks
 // the fronted route's own 4xx (returned verbatim through finish): definitive.
-type StepError = Error & {status: number; fronted?: boolean};
-function stepErr(message: string, status: number, fronted = false): StepError {
-  return Object.assign(new Error(message), {status, fronted});
+type StepError = Error & {status: number; fronted?: boolean; said?: string};
+function stepErr(message: string, status: number, fronted = false, said?: string): StepError {
+  return Object.assign(new Error(message), {status, fronted, ...(said ? {said} : {})});
 }
 
 // The finished upload's image bytes, keyed exactly as the remote path keys
@@ -703,8 +706,12 @@ function stepErr(message: string, status: number, fronted = false): StepError {
 // without an uploadId (a voice note's msgId) has no URL to key by.
 function cacheOwnImage(row: TransferRow, client: TransferClient, bytes: Blob): void {
   if (row.kind !== 'upload' || !/^image\//i.test(row.mime)) return;
-  const uploadId = (row.result as {uploadId?: unknown} | undefined)?.uploadId;
+  const result = row.result as {uploadId?: unknown; original?: unknown} | undefined;
+  const uploadId = result?.uploadId;
   if (typeof uploadId !== 'string' || !uploadId) return;
+  // A HEIC the engine converted: its uploadId is the engine's JPEG, not these
+  // bytes, which must never be served from the cache under that URL.
+  if (result?.original) return;
   const blob = bytes.type === row.mime ? bytes : new Blob([bytes], {type: row.mime});
   putImage(client.uploadUrl(uploadId), blob);
 }
@@ -866,7 +873,13 @@ async function moveBytes(row: TransferRow, client: TransferClient, bytes: Blob):
     // 4xx handed back verbatim (x-cyc-fronted: 1; its cap, a bad file). Retry
     // cannot help. Any other 4xx (401/403/429 from the tunnel or the transfer
     // route itself) is transient and retried below, never gone.
-    throw stepErr(`transfer finish failed: HTTP ${fin.status}`, fin.status, true);
+    const said = (fin.body as {error?: unknown} | null)?.error;
+    throw stepErr(
+      `transfer finish failed: HTTP ${fin.status}`,
+      fin.status,
+      true,
+      typeof said === 'string' ? said.slice(0, 240) : undefined
+    );
   }
   throw stepErr(`transfer finish failed: HTTP ${fin.status}`, fin.status);
 }

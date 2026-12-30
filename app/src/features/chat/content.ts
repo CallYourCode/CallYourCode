@@ -95,7 +95,10 @@ export function sessionMedia(
         refId: up.uploadId,
         name: up.name,
         size: up.size,
-        ts: m.ts
+        ts: m.ts,
+        ...(up.original?.uploadId
+          ? {original: {refId: up.original.uploadId, name: up.original.name}}
+          : {})
       });
     }
     if (m.file && (m.file.fileKind === 'image' || !m.file.inline)) {

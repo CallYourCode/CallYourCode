@@ -19,7 +19,7 @@ import type {CycReplyTo} from '../../../types';
 import {openMenu, openSheet, type CycMenuItem} from '../../../components/popupMenu';
 import {touchCapable} from '@/shared/capabilities';
 import {WebAudioClip} from '../../../audio/webAudioClip';
-import {isHeic, heicToJpegForUpload} from '@/features/media/heic';
+import {isHeic, heicToJpegForUpload, typedHeic} from '@/features/media/heic';
 import {blobKey, canPreview, dpr, previewOf} from '@/features/media/preview';
 import {cyclog} from '@/shared/logging';
 import {toast} from '../../../components/widgets';
@@ -109,6 +109,8 @@ export type ComposerBlocksDeps = {
 
   applyPlaceholder(text: string): void;
   onStage?: (file: File, onProgress: (ratio: number) => void) => Promise<unknown>;
+  // The open chat's engine converts HEIC itself: a picked HEIC stays as it is.
+  engineTakesHeic?: () => boolean;
   onJumpToReply?: (replyTo: CycReplyTo) => void;
 };
 
@@ -121,6 +123,7 @@ export function createComposerBlocks(deps: ComposerBlocksDeps) {
     setEmpty,
     applyPlaceholder,
     onStage,
+    engineTakesHeic,
     onJumpToReply
   } = deps;
 
@@ -315,11 +318,13 @@ export function createComposerBlocks(deps: ComposerBlocksDeps) {
   // size (48 MB for a 12 MP photo). A chip removed, sent or switched away
   // before its turn is skipped, and asked again if it comes back.
   const previewAsked = new WeakSet<HTMLImageElement>();
+  // HEICs being converted here (an engine that does not convert them): their
+  // thumbnail comes with the converted JPEG's chip.
+  const converting = new WeakSet<File>();
   const wantPreview = (block: ComposerBlock & {kind: 'attach'}, chip: HTMLElement) => {
     const img = chip.querySelector<HTMLImageElement>('img.cyc-attach-thumb');
     const f = block.staged.file;
-    // A HEIC's thumbnail comes with its converted JPEG's chip.
-    if (!img || previewAsked.has(img) || isHeic(f)) return;
+    if (!img || previewAsked.has(img) || converting.has(f)) return;
     previewAsked.add(img);
     const show = (b: Blob) => {
       const url = URL.createObjectURL(b);
@@ -701,6 +706,7 @@ export function createComposerBlocks(deps: ComposerBlocksDeps) {
   const convertThenUpload = (st: Staged, source: File, render = true) => {
     st.error = null;
     st.retry = () => convertThenUpload(st, source);
+    converting.add(source);
     if (render) renderBlocks();
     heicToJpegForUpload(source).then(
       (jpeg) => {
@@ -734,11 +740,18 @@ export function createComposerBlocks(deps: ComposerBlocksDeps) {
       toast(tooLargeCopy(f.size, KIND_CAP.upload), 6000);
       return null;
     }
-    const st: Staged = {file: f, upload: null, progress: 0, done: false, error: null, fromPage};
+    // A HEIC whose type the picker dropped is typed from its name (same bytes).
+    const file = typedHeic(f);
+    const st: Staged = {file, upload: null, progress: 0, done: false, error: null, fromPage};
     const block: ComposerBlock & {kind: 'attach'} = {kind: 'attach', staged: st};
     blocks.push(block);
 
-    if (isHeic(f)) convertThenUpload(st, f, false);
+    // An engine that converts HEIC itself gets the original, untouched: no
+    // decode and no canvas here, and the chip's thumbnail is a bounded preview
+    // (or its plain tile, in a browser that cannot decode HEIC). Any other
+    // engine gets the JPEG made here, as before; the send's chokepoint
+    // (attachSend) decides again against the engine it actually goes to.
+    if (isHeic(file) && !engineTakesHeic?.()) convertThenUpload(st, file, false);
     else beginUpload(st);
     return block;
   };

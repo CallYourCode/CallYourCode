@@ -153,9 +153,11 @@ function plantSession(): CycEngineSession {
   return s;
 }
 
-type Planted = {conn: Conn; sent: unknown[][]};
+type Planted = {conn: Conn; sent: unknown[][]; can: Set<string>};
 function plantConn(): Planted {
   const sent: unknown[][] = [];
+  // what the engine's `can` frame said (an old engine: nothing about HEIC)
+  const can = new Set<string>(['words']);
   const conn = {
     key: KEY,
     state: 'connected',
@@ -172,11 +174,12 @@ function plantConn(): Planted {
         sent.push(a);
         return true;
       },
-      uploadUrl: (id: string) => `http://engine.test/upload/${id}`
+      uploadUrl: (id: string) => `http://engine.test/upload/${id}`,
+      can: (feature: string) => can.has(feature)
     }
   } as unknown as Conn;
   conns.push(conn);
-  return {conn, sent};
+  return {conn, sent, can};
 }
 
 const png = (n: number) => new File([new Uint8Array(n)], 'shot.png', {type: 'image/png'});
@@ -941,5 +944,154 @@ describe('HEIC normalized at the upload chokepoint', () => {
     expect((blob as File).type).toBe('image/jpeg');
     expect((blob as File).size).toBe(jpegOut.size);
     expect(intents.get(m.cid!)?.kind).toBe('send-files');
+  });
+});
+
+// HEIC to an engine that converts it itself (its `can` frame says "heic"): the
+// original goes as it is, nothing is decoded on this device, and the send is
+// only built once the engine's finish answers with the JPEG it made and the
+// original under it. An engine that took the bytes without converting them is
+// a definitive failure, never a raw HEIC handed to the agent.
+describe('HEIC originals to an engine that converts them', () => {
+  let s: CycEngineSession;
+  let planted: Planted;
+  const heicWin = window as Window & {__cycHeicDecoder?: (b: Blob) => Promise<Blob>};
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.clearAllMocks();
+    rows.clear();
+    vault.clear();
+    enqueuing.clear();
+    previews.length = 0;
+    shared.abandoned.length = 0;
+    shared.settled.length = 0;
+    __resetForTest();
+    intents.__resetForTest();
+    sync.__resetLiveForTest();
+    drain.__resetForTest(() => 0.5);
+    resetSends();
+    sessions.clear();
+    s = plantSession();
+    planted = plantConn();
+    planted.can.add('heic');
+    settle();
+    heicWin.__cycHeicDecoder = vi.fn(async () => {
+      throw new Error('nothing may be decoded on this device');
+    });
+  });
+  afterEach(() => {
+    drain.__resetForTest();
+    vi.useRealTimers();
+    conns.length = 0;
+    sessions.clear();
+    delete heicWin.__cycHeicDecoder;
+  });
+
+  const heicBytes = new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63, 1, 2, 3]);
+  const send = (files: File[]) =>
+    sendAttachments(s.id, {
+      text: 'look',
+      wireText: 'look',
+      files: files.map((file, i) => ({
+        key: `k-${i}`,
+        file,
+        name: file.name,
+        mime: file.type || 'application/octet-stream',
+        at: 4,
+        wireAt: 4
+      })),
+      words: []
+    });
+
+  // The engine's /upload reply for a HEIC it converted.
+  const finishConverted = (key: string, jpegId: string, origId: string) => {
+    const r = rows.get(key)!;
+    r.state = 'done';
+    r.result = {
+      uploadId: jpegId,
+      name: (r.name ?? 'x').replace(/\.(heic|heif)$/i, '') + '.jpg',
+      mime: 'image/jpeg',
+      size: 999,
+      path: `/uploads/${jpegId}`,
+      image: true,
+      width: 48,
+      height: 64,
+      original: {uploadId: origId, name: r.name ?? 'x', mime: r.mime, size: r.size, path: `/uploads/${origId}`}
+    } as CycUpload;
+    for (const fn of resultHandlers) fn(r);
+  };
+
+  test('the original is enqueued as it is, typed as HEIC, with nothing decoded here', async () => {
+    const typed = new File([heicBytes], 'IMG_0001.HEIC', {type: 'image/heic'});
+    // a picker that dropped the type: the name says HEIF
+    const bare = new File([heicBytes], 'IMG_0002.heif', {type: ''});
+    const id = send([typed, bare]);
+    // synchronous, like any other file: no conversion to wait for
+    expect(transfers.enqueue).toHaveBeenCalledTimes(2);
+    const [[b0, m0], [b1, m1]] = vi.mocked(transfers.enqueue).mock.calls;
+    expect(b0).toBe(typed);
+    expect(b1).toBe(bare);
+    expect(m0).toMatchObject({key: 'k-0', mime: 'image/heic', name: 'IMG_0001.HEIC'});
+    expect(m1).toMatchObject({key: 'k-1', mime: 'image/heif', name: 'IMG_0002.heif'});
+    expect(heicWin.__cycHeicDecoder).not.toHaveBeenCalled();
+    const m = s.messages.find((x) => x.id === id) as CycEngineMessage;
+    await flush();
+    expect(payloadOf(m.cid!)?.attachMeta).toMatchObject({
+      'k-0': {mime: 'image/heic', name: 'IMG_0001.HEIC', image: true},
+      'k-1': {mime: 'image/heif', name: 'IMG_0002.heif', image: true}
+    });
+  });
+
+  test("the wire names the engine's JPEG with the original under it, and the HEIC is never aliased to it", async () => {
+    const heic = new File([heicBytes], 'IMG_0006.HEIC', {type: 'image/heic'});
+    const shot = png(50);
+    const id = send([heic, shot]);
+    const m = s.messages.find((x) => x.id === id) as CycEngineMessage;
+    await flush();
+    finishConverted('k-0', 'jpg-1', 'orig-1');
+    finish('k-1', 'png-1');
+    await flush();
+    expect(planted.sent).toHaveLength(1);
+    const extra = planted.sent[0][2] as {uploads?: CycUpload[]};
+    expect(extra.uploads?.map((u) => u.uploadId)).toEqual(['jpg-1', 'png-1']);
+    expect(extra.uploads?.[0]).toMatchObject({
+      name: 'IMG_0006.jpg',
+      mime: 'image/jpeg',
+      width: 48,
+      height: 64,
+      original: {uploadId: 'orig-1', name: 'IMG_0006.HEIC', mime: 'image/heic'}
+    });
+    // the PNG's engine id paints from its local file; the JPEG comes from the engine
+    expect(previews).toContain('png-1');
+    expect(previews).not.toContain('jpg-1');
+    expect(m.uploads?.[0]?.uploadId).toBe('jpg-1');
+  });
+
+  test('an engine that kept the HEIC without converting it fails the message, gone, and sends nothing', async () => {
+    const heic = new File([heicBytes], 'IMG_0007.HEIC', {type: 'image/heic'});
+    const id = send([heic]);
+    const m = s.messages.find((x) => x.id === id) as CycEngineMessage;
+    await flush();
+    finish('k-0', 'raw-1'); // an old engine's reply: the HEIC stored as it came
+    await flush();
+    expect(planted.sent).toHaveLength(0);
+    expect(m.status).toBe('failed');
+    expect(m.sendGone).toBe(true);
+    expect(m.failReason).toBe(
+      'IMG_0007.HEIC reached an engine that does not convert HEIC, so nothing was sent; remove it and attach again'
+    );
+  });
+
+  test('an engine that does not say "heic" gets the JPEG made here, as before', async () => {
+    planted.can.delete('heic');
+    const jpegOut = new Blob(['jpeg-out'], {type: 'image/jpeg'});
+    heicWin.__cycHeicDecoder = vi.fn(async () => jpegOut);
+    send([new File([heicBytes], 'IMG_0008.HEIC', {type: 'image/heic'})]);
+    expect(transfers.enqueue).not.toHaveBeenCalled();
+    await flush();
+    const [blob, meta] = vi.mocked(transfers.enqueue).mock.calls[0];
+    expect(meta).toMatchObject({mime: 'image/jpeg', name: 'IMG_0008.jpg'});
+    expect((blob as File).size).toBe(jpegOut.size);
   });
 });

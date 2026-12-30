@@ -455,6 +455,37 @@ describe('a large photo batch', () => {
       delete (window as any).__cycHeicDecoder;
     }
   });
+  test('to an engine that converts HEIC, the original stays staged: nothing converted, one bounded preview', async () => {
+    const decoder = vi.fn(async () => new Blob(['j'], {type: 'image/jpeg'}));
+    (window as any).__cycHeicDecoder = decoder;
+    try {
+      const {api} = makeBlocks({engineTakesHeic: () => true});
+      const heic = new File(['h'], 'IMG_2.HEIC', {type: 'image/heic'});
+      api.stage(heic);
+      await settle();
+      expect(decoder).not.toHaveBeenCalled();
+      expect(api.staged()[0].file).toBe(heic);
+      const chip = api.blocksRow.querySelector('.cyc-attach-chip');
+      expect(chip.querySelector('.cyc-attach-name').textContent).toBe('IMG_2.HEIC');
+      // the chip asked for its preview of the original, once, on the shared queue
+      expect(decodes).toEqual([heic]);
+      expect(thumbs(api)[0].src).toBeTruthy();
+    } finally {
+      delete (window as any).__cycHeicDecoder;
+    }
+  });
+  test('a HEIC whose type the picker dropped is staged typed from its name, same bytes', async () => {
+    const {api} = makeBlocks({engineTakesHeic: () => true});
+    const bare = new File(['hh'], 'IMG_3.heif', {type: ''});
+    api.stage(bare);
+    await settle();
+    const st = api.staged()[0].file;
+    expect(st.type).toBe('image/heif');
+    expect(st.name).toBe('IMG_3.heif');
+    expect(st.size).toBe(bare.size);
+    // an image chip with a thumbnail, not a document card
+    expect(api.blocksRow.querySelector('.cyc-attach-chip img.cyc-attach-thumb')).toBeTruthy();
+  });
   test("an unpainted <img>'s header load gives the displayed dimensions at once", () => {
     hold = true; // no preview finishes: the dimensions do not wait for one
     const {api} = makeBlocks();

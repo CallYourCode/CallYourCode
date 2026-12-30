@@ -40,6 +40,9 @@ export type ViewerItem = {
   // viewer resolves it (never a URL captured earlier that may since have been
   // revoked); tried after the cache, before the wire.
   local?: () => string | undefined;
+  // What Download saves when it is not the picture shown: the original a HEIC
+  // was converted from, byte for byte, under its own name.
+  save?: {url: string; name: string};
 };
 
 // The viewer's own states over the stage, so the stage is never a silent black
@@ -133,20 +136,21 @@ export function openImageViewer(
   btnSave.setAttribute('aria-label', 'Download');
   const saveCurrent = async () => {
     const item = list[at];
-    const name = item.name || 'image';
+    const url = item.save?.url ?? item.url;
+    const name = item.save?.name || item.name || 'image';
     let blob: Blob | null = null;
     try {
-      blob = item.bytes ? await item.bytes() : null;
+      blob = !item.save && item.bytes ? await item.bytes() : null;
     } catch {}
     if (!blob) {
       try {
-        const res = await engineCapFetch(item.url, {signal: AbortSignal.timeout(15_000)});
+        const res = await engineCapFetch(url, {signal: AbortSignal.timeout(15_000)});
         if (res.ok) blob = await res.blob();
       } catch {}
     }
     if (closed) return;
     if (blob) saveBlob(name, blob);
-    else saveHref(name, item.url);
+    else saveHref(name, url);
   };
   btnSave.addEventListener('click', (e) => {
     e.stopPropagation();

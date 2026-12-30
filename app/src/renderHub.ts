@@ -742,7 +742,10 @@ export function createRenderHub(deps: RenderHubDeps) {
               media.openAlbumAt(uploadKey(u.uploadId), {
                 url: engine.uploadUrl(s.id, id),
                 name: u.name,
-                local: () => localUploadUrl(u.uploadId)
+                local: () => localUploadUrl(u.uploadId),
+                ...(u.original?.uploadId
+                  ? {save: {url: engine.uploadUrl(s.id, u.original.uploadId), name: u.original.name}}
+                  : {})
               });
               return;
             }

@@ -478,6 +478,46 @@ describe('transfer worker', () => {
     expect(putImage).not.toHaveBeenCalled();
   });
 
+  // A HEIC sent as its original to an engine that converts it: the finish's
+  // uploadId is the engine's JPEG, so the HEIC bytes in hand must never be
+  // cached under that URL (a browser that cannot decode HEIC would paint the
+  // album's tile broken from the cache).
+  test('a HEIC the engine converted is not cached under its JPEG id', async () => {
+    const client = fakeClient({
+      transferFinish: vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        body: {uploadId: 'srv-jpg-1', name: 'IMG_1.jpg', mime: 'image/jpeg', size: 900,
+          original: {uploadId: 'srv-heic-1', name: 'IMG_1.HEIC', mime: 'image/heic', size: CHUNK + 100}}
+      }))
+    });
+    conn = plantConn('connected', client);
+    vi.mocked(clipVault.get).mockResolvedValue({blob: twoChunkBlob('image/heic')} as never);
+    seed(row({kind: 'upload', mime: 'image/heic', name: 'IMG_1.HEIC'}));
+    await flush();
+    expect(store.get('c1')!.state).toBe('done');
+    expect(putImage).not.toHaveBeenCalled();
+    expect(clipVault.release).toHaveBeenCalled();
+  });
+
+  test("a HEIC the engine could not convert (fronted 415) is gone with the engine's own words", async () => {
+    const s = sessions.get(SID)!;
+    const m = {id: 'o415', role: 'user', kind: 'text', text: '', ts: 1, status: 'sending', cid: 'o415',
+      sendPct: 0} as CycEngineMessage;
+    s.messages.push(m);
+    conn = plantConn('connected', fakeClient({
+      transferFinish: vi.fn(async () => ({ok: false, status: 415, fronted: true,
+        body: {error: 'the HEIC photo is 10000 x 8000 (80 MP), over the 50 MP this engine converts'}}))
+    }));
+    vi.mocked(clipVault.get).mockResolvedValue({blob: twoChunkBlob('image/heic')} as never);
+    seed(row({key: 'k415', blobKey: 'k415', kind: 'upload', ownerCid: 'o415', mime: 'image/heic'}));
+    await flush();
+    const said = 'the HEIC photo is 10000 x 8000 (80 MP), over the 50 MP this engine converts';
+    expect(store.get('k415')!.state).toBe('gone');
+    expect(store.get('k415')!.refused).toBe(said);
+    expect(m).toMatchObject({status: 'failed', sendGone: true, failReason: said});
+  });
+
   test('gone only on a definitive 4xx (size cap), and it releases the bytes', async () => {
     const err = Object.assign(new Error('too large'), {status: 413});
     const client = fakeClient({transferBegin: vi.fn(async () => Promise.reject(err))});

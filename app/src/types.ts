@@ -65,6 +65,8 @@ export type CycMessage = {
     textLen?: number;
     width?: number;
     height?: number;
+    // a HEIC the engine converted: this is its JPEG, `original` the HEIC as sent
+    original?: {uploadId: string; name: string; mime: string; size: number; path?: string};
   };
 
   uploads?: CycMessage['upload'][];
@@ -122,6 +124,9 @@ export type CycMediaItem = {
   size: number;
   ts: number;
   url: string;
+  // An upload the engine converted (a HEIC): the original as it was sent, what
+  // the viewer's download saves.
+  original?: {refId: string; name: string};
 };
 
 /** A session record held in the store: a row of the agent's log beside the
