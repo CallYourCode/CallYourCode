@@ -15,14 +15,20 @@ import {
   rememberLocalUpload,
   settleLocalUpload
 } from '@/features/composer/localUploadUrls';
-import {heicToJpegForUpload, heicType, isHeic, isHeicType} from '@/features/media/heic';
+import {
+  HeicUnconvertible,
+  heicToJpegForUpload,
+  heicType,
+  isHeic,
+  isHeicType
+} from '@/features/media/heic';
 import type {CycReplyTo} from '../../types';
 import type {CycUpload} from '../contract';
 import type {CycEngineMessage} from './types';
 import {notifyNow, sessions} from './registry';
 import {uploadUrl} from './urls';
 import {stampRowId} from './rows/core';
-import {discardSend, engineCan, findByCid, quoteForWire, writeAndArm} from './sends';
+import {discardSend, engineSays, findByCid, quoteForWire, writeAndArm} from './sends';
 
 // File and image attachments over the resumable transfer queue (Lane A).
 //
@@ -198,6 +204,17 @@ function newCid(): string {
   return crypto.randomUUID?.() ?? Date.now().toString(36) + Math.random().toString(36).slice(2);
 }
 
+// What a send says when neither this browser nor its engine can convert a
+// HEIC: an engine that said it does not convert HEIC needs updating (or the
+// photo sent as a JPEG); one not heard from yet may, once it is connected.
+function unconvertibleWords(engineConverts: boolean | undefined): string {
+  return engineConverts === false
+    ? "this browser can't convert HEIC photos and this engine doesn't either: update the engine, " +
+        'or send the photo as a JPEG'
+    : "this browser can't convert HEIC photos, and the engine is not connected to convert them: " +
+        'retry once it is';
+}
+
 // Send a message with attachments. Returns the local message id (or '' when
 // there is no such session to hang a row on).
 export function sendAttachments(sessionId: string, opts: AttachSendOpts): string {
@@ -215,10 +232,12 @@ export function sendAttachments(sessionId: string, opts: AttachSendOpts): string
   // HEIC itself (`can` says "heic") gets every original untouched, typed as
   // HEIC: no decode, no canvas, no JPEG made on this device; its finish answers
   // with the JPEG it made and the original under it (checked in wireFromRows).
-  // Any other engine (an old one, or one whose `can` is not in yet) gets the
-  // JPEG made here, as it always has (normalizeThenSend below).
+  // Any other engine (an old one, or one not heard from yet: offline, or its
+  // hello not in) gets the JPEG made here, as it always has (normalizeThenSend
+  // below), and where this browser cannot make one the send fails at once,
+  // saying what to do; its retry decides again (decideThenSend).
   const heics = opts.files.filter((f) => isHeic(f.file));
-  const heicOriginals = heics.length > 0 && engineCan(sessionId, 'heic');
+  const heicOriginals = heics.length > 0 && engineSays(sessionId, 'heic') === true;
   if (heicOriginals) {
     for (const f of heics) f.mime = heicType(f.file);
     cyclog('attach.heic-originals', {
@@ -362,7 +381,14 @@ export function sendAttachments(sessionId: string, opts: AttachSendOpts): string
         holdPreview(f.key, jpeg, isImage(jpeg.type));
       }
     } catch (e) {
-      failAttach(intentPayload, e instanceof Error ? e.message : 'HEIC conversion failed');
+      failAttach(
+        intentPayload,
+        e instanceof HeicUnconvertible
+          ? unconvertibleWords(engineSays(sessionId, 'heic'))
+          : e instanceof Error
+            ? e.message
+            : 'HEIC conversion failed'
+      );
       return;
     }
     heicRetries.delete(cid);
@@ -370,8 +396,36 @@ export function sendAttachments(sessionId: string, opts: AttachSendOpts): string
     commit();
   }
 
+  // A retry decides again: the engine may have connected, or been updated,
+  // since. One that converts HEIC now gets the originals still held here.
+  function sendOriginals(): void {
+    const still = opts.files.filter((f) => isHeic(f.file));
+    for (const f of still) {
+      f.mime = heicType(f.file);
+      const mt = attachMeta[f.key];
+      if (mt) {
+        mt.mime = f.mime;
+        mt.image = true;
+      }
+      holdPreview(f.key, f.file, true);
+    }
+    cyclog('attach.heic-originals', {
+      cid,
+      session: sessionId,
+      files: still.length,
+      why: 'on retry this engine converts HEIC itself: the originals go as they are'
+    });
+    heicRetries.delete(cid);
+    for (const f of opts.files) enqueueOne(f);
+    commit();
+  }
+  const decideThenSend = (): void => {
+    if (engineSays(sessionId, 'heic') === true) sendOriginals();
+    else void normalizeThenSend();
+  };
+
   if (heics.length && !heicOriginals) {
-    heicRetries.set(cid, () => void normalizeThenSend());
+    heicRetries.set(cid, decideThenSend);
     void normalizeThenSend();
     return msg.id;
   }
@@ -382,8 +436,9 @@ export function sendAttachments(sessionId: string, opts: AttachSendOpts): string
 }
 
 // A send whose HEIC failed to convert at the chokepoint never wrote an intent
-// (there were no bytes to name), so its retry is not the drain's -- it re-runs
-// the conversion from the files still held in memory. The bubble tap routes
+// (there were no bytes to name), so its retry is not the drain's -- it decides
+// again from the files still held in memory (decideThenSend): the originals to
+// an engine that now converts HEIC, else the conversion here once more. The bubble tap routes
 // here through sends.retrySend before the generic rebuild path.
 export function retryAttachConversion(sessionId: string, localId: string): boolean {
   const s = sessions.get(sessionId);

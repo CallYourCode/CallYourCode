@@ -9,7 +9,16 @@ vi.hoisted(() => {
 const {heic2anyDefault} = vi.hoisted(() => ({heic2anyDefault: vi.fn()}));
 vi.mock('heic2any', () => ({default: heic2anyDefault}));
 
-import {heicToJpegForUpload, heicType, isHeic, isHeicType, typedHeic} from '../features/media/heic';
+import {
+  HeicUnconvertible,
+  __resetHeicProbe,
+  heicToJpegForUpload,
+  heicType,
+  isHeic,
+  isHeicType,
+  typedHeic
+} from '../features/media/heic';
+import {fullRes, fullResWaiting} from '../features/media/fullRes';
 import {
   createComposerBlocks,
   type ComposerBlocksDeps
@@ -104,12 +113,14 @@ describe('HEIC decode strategy order', () => {
   beforeEach(() => {
     delete heicWindow.__cycHeicDecoder;
     heic2anyDefault.mockReset();
+    __resetHeicProbe();
   });
 
   afterEach(() => {
     delete heicWindow.__cycHeicDecoder;
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+    __resetHeicProbe();
   });
 
   // Stub the native seam: createImageBitmap plus an OffscreenCanvas whose
@@ -218,6 +229,69 @@ describe('HEIC decode strategy order', () => {
       quality: 0.92
     });
     expect(out).toMatchObject({name: 'x.jpg', type: 'image/jpeg'});
+  });
+});
+
+// Under the app's served policy (script-src 'self' blob:, no 'unsafe-eval')
+// heic2any cannot run: it threw an EvalError outside its own promise, which
+// never settled, and the conversion held the shared full-resolution queue for
+// good (no preview after it, the send stuck "preparing";
+// scratchpad/photo-batch/final/heic-r2-1-repro). Where the page may not
+// evaluate code, a HEIC the browser cannot decode must fail at once.
+describe('HEIC with no converter on the page', () => {
+  const heicFile = () => new File([new Uint8Array(50)], 'IMG_7.HEIC', {type: 'image/heic'});
+  // what the policy does to `new Function`: an EvalError, thrown at once
+  const forbidEval = () =>
+    vi.stubGlobal(
+      'Function',
+      function () {
+        throw new EvalError("Refused to evaluate a string as JavaScript because 'unsafe-eval' is not allowed");
+      } as unknown as FunctionConstructor
+    );
+  beforeEach(() => {
+    delete heicWindow.__cycHeicDecoder;
+    heic2anyDefault.mockReset();
+    // heic2any as it behaves under the policy: its promise never settles
+    heic2anyDefault.mockImplementation(() => new Promise(() => {}));
+    __resetHeicProbe();
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    __resetHeicProbe();
+  });
+
+  test('a HEIC this browser cannot decode fails at once, heic2any is never asked, and the queue moves on', async () => {
+    vi.stubGlobal('createImageBitmap', vi.fn(async () => Promise.reject(new Error('cannot decode HEIC'))));
+    forbidEval();
+    await expect(heicToJpegForUpload(heicFile())).rejects.toBeInstanceOf(HeicUnconvertible);
+    expect(heic2anyDefault).not.toHaveBeenCalled();
+    // the next full-resolution job (another photo's preview) runs
+    await expect(fullRes(async () => 'next')).resolves.toBe('next');
+    expect(fullResWaiting()).toBe(0);
+  });
+
+  test('a browser that decodes HEIC itself still converts, policy or not', async () => {
+    const convertToBlob = vi.fn(async () => new Blob(['native-jpeg'], {type: 'image/jpeg'}));
+    vi.stubGlobal(
+      'OffscreenCanvas',
+      class {
+        constructor(
+          public width: number,
+          public height: number
+        ) {}
+        getContext() {
+          return {drawImage: vi.fn()};
+        }
+        convertToBlob = convertToBlob;
+      }
+    );
+    vi.stubGlobal(
+      'createImageBitmap',
+      vi.fn(async () => ({width: 4, height: 3, close: vi.fn()}) as unknown as ImageBitmap)
+    );
+    forbidEval();
+    await expect(heicToJpegForUpload(heicFile())).resolves.toMatchObject({name: 'IMG_7.jpg', type: 'image/jpeg'});
+    expect(heic2anyDefault).not.toHaveBeenCalled();
   });
 });
 

@@ -132,6 +132,7 @@ import {
 } from '../engine/store/sends';
 import type {CycEngineMessage, CycEngineSession} from '../engine/store';
 import type {CycUpload} from '../engine/contract';
+import {HeicUnconvertible} from '../features/media/heic';
 
 const KEY = 'ws://attach-engine.test:7790/ws';
 const SID = KEY + '|p1';
@@ -1101,5 +1102,107 @@ describe('HEIC originals to an engine that converts them', () => {
     const [blob, meta] = vi.mocked(transfers.enqueue).mock.calls[0];
     expect(meta).toMatchObject({mime: 'image/jpeg', name: 'IMG_0008.jpg'});
     expect((blob as File).size).toBe(jpegOut.size);
+  });
+});
+
+// A HEIC where neither this browser nor the engine can convert it. Before,
+// the conversion waited on heic2any, which never settles under the app's
+// policy, so the send sat "preparing" for good. Now it fails at once in words
+// that say what to do, nothing raw is parked, and its retry decides again: an
+// engine that has since connected and says "heic" gets the original.
+describe('HEIC with no converter anywhere', () => {
+  let s: CycEngineSession;
+  let planted: Planted;
+  const heicWin = window as Window & {__cycHeicDecoder?: (b: Blob) => Promise<Blob>};
+  const heicBytes = new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63, 1, 2, 3]);
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.clearAllMocks();
+    rows.clear();
+    vault.clear();
+    enqueuing.clear();
+    previews.length = 0;
+    shared.abandoned.length = 0;
+    shared.settled.length = 0;
+    shared.copies.length = 0;
+    __resetForTest();
+    intents.__resetForTest();
+    sync.__resetLiveForTest();
+    drain.__resetForTest(() => 0.5);
+    resetSends();
+    sessions.clear();
+    s = plantSession();
+    planted = plantConn();
+    settle();
+    // the page's decode, as in a browser without HEIC under the served policy
+    heicWin.__cycHeicDecoder = vi.fn(async () => {
+      throw new HeicUnconvertible();
+    });
+  });
+  afterEach(() => {
+    drain.__resetForTest();
+    vi.useRealTimers();
+    conns.length = 0;
+    sessions.clear();
+    delete heicWin.__cycHeicDecoder;
+  });
+
+  const sendOne = () => {
+    const f = new File([heicBytes], 'IMG_0009.HEIC', {type: 'image/heic'});
+    return sendAttachments(s.id, {
+      text: 'look',
+      wireText: 'look',
+      files: [{key: 'k-h', file: f, name: f.name, mime: f.type, at: 4, wireAt: 4}],
+      words: []
+    });
+  };
+
+  test('an engine not heard from yet: the send fails at once saying to retry once it is connected; nothing raw is parked', async () => {
+    planted.conn.state = 'disconnected';
+    planted.conn.helloSettled = false;
+    planted.can.add('heic'); // a stale list is not an answer while it is not connected
+    const id = sendOne();
+    await flush();
+    const m = s.messages.find((x) => x.id === id) as CycEngineMessage;
+    expect(m.status).toBe('failed');
+    expect(m.failReason).toBe(
+      "this browser can't convert HEIC photos, and the engine is not connected to convert them: retry once it is"
+    );
+    expect(m.sendGone).toBeUndefined();
+    expect(transfers.enqueue).not.toHaveBeenCalled();
+    expect(intents.get(m.cid!)).toBeUndefined();
+  });
+
+  test('an engine that said it does not convert HEIC: the send fails at once, saying to update it or send a JPEG', async () => {
+    const id = sendOne();
+    await flush();
+    const m = s.messages.find((x) => x.id === id) as CycEngineMessage;
+    expect(m.status).toBe('failed');
+    expect(m.failReason).toBe(
+      "this browser can't convert HEIC photos and this engine doesn't either: update the engine, or send the photo as a JPEG"
+    );
+    expect(transfers.enqueue).not.toHaveBeenCalled();
+  });
+
+  test('its retry decides again: connected now and saying "heic", the engine gets the original untouched', async () => {
+    planted.conn.state = 'disconnected';
+    planted.conn.helloSettled = false;
+    const id = sendOne();
+    await flush();
+    const m = s.messages.find((x) => x.id === id) as CycEngineMessage;
+    expect(m.status).toBe('failed');
+    planted.conn.state = 'connected';
+    planted.conn.helloSettled = true;
+    planted.can.add('heic');
+    retrySend(s.id, id);
+    await flush();
+    expect(transfers.enqueue).toHaveBeenCalledTimes(1);
+    const [blob, meta] = vi.mocked(transfers.enqueue).mock.calls[0];
+    expect((blob as File).name).toBe('IMG_0009.HEIC');
+    expect((blob as File).size).toBe(heicBytes.length);
+    expect(meta).toMatchObject({key: 'k-h', mime: 'image/heic', name: 'IMG_0009.HEIC'});
+    expect(payloadOf(m.cid!)?.attachMeta?.['k-h']).toMatchObject({mime: 'image/heic', image: true});
+    expect(m.status).toBe('sending');
   });
 });

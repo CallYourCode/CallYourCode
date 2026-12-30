@@ -651,7 +651,7 @@ export function createComposerWiring(deps: ComposerWiringDeps) {
     onJumpToReply: (r) => deps.jumpToReply(r),
     engineTakesHeic: () => {
       const s = active();
-      return !!s && engine.engineCan(s.id, 'heic');
+      return s ? engine.engineSays(s.id, 'heic') : undefined;
     },
 
     onAttach: async (files, compose, replyTo) => {

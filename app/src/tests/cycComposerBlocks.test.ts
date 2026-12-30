@@ -15,6 +15,7 @@ import {
 import {setPresentationTheme, themePainterCount} from '../components/presentation';
 import {resetPreviewCache} from '../features/media/preview';
 import {fullResWaiting} from '../features/media/fullRes';
+import {HeicUnconvertible} from '../features/media/heic';
 
 // jsdom's Blob has no arrayBuffer(); read through FileReader as browsers would.
 Blob.prototype.arrayBuffer ??= function (this: Blob) {
@@ -470,6 +471,48 @@ describe('a large photo batch', () => {
       // the chip asked for its preview of the original, once, on the shared queue
       expect(decodes).toEqual([heic]);
       expect(thumbs(api)[0].src).toBeTruthy();
+    } finally {
+      delete (window as any).__cycHeicDecoder;
+    }
+  });
+  test('to an engine not heard from yet (offline), the original stays staged: the send decides', async () => {
+    const decoder = vi.fn(async () => new Blob(['j'], {type: 'image/jpeg'}));
+    (window as any).__cycHeicDecoder = decoder;
+    try {
+      const {api} = makeBlocks({engineTakesHeic: () => undefined});
+      const heic = new File(['h'], 'IMG_4.HEIC', {type: 'image/heic'});
+      api.stage(heic);
+      await settle();
+      expect(decoder).not.toHaveBeenCalled();
+      expect(api.staged()[0].file).toBe(heic);
+      expect(api.staged()[0].error).toBeNull();
+    } finally {
+      delete (window as any).__cycHeicDecoder;
+    }
+  });
+  test('no converter here and an engine that has none: the chips fail with one message for the pick, and a tap after the engine says "heic" keeps the original', async () => {
+    (window as any).__cycHeicDecoder = vi.fn(async () => {
+      throw new HeicUnconvertible();
+    });
+    let takes: boolean | undefined = false;
+    try {
+      const {api} = makeBlocks({engineTakesHeic: () => takes});
+      const a = new File(['a'], 'IMG_5.HEIC', {type: 'image/heic'});
+      const b = new File(['b'], 'IMG_6.HEIC', {type: 'image/heic'});
+      api.stage(a);
+      api.stage(b);
+      await vi.waitFor(() => expect(api.staged().every((x) => x.error instanceof HeicUnconvertible)).toBe(true));
+      expect(toast).toHaveBeenCalledTimes(1);
+      expect(String(toast.mock.calls[0][0])).toContain("This browser can't convert HEIC photos");
+      const chip = api.blocksRow.querySelector('.cyc-attach-chip')!;
+      expect(chip.querySelector('.cyc-attach-name')!.textContent).toBe('IMG_5.HEIC, tap to retry');
+      // the engine connects and says it converts HEIC: the tap keeps the original
+      takes = true;
+      (chip as HTMLElement).click();
+      await settle();
+      expect(api.staged()[0].file).toBe(a);
+      expect(api.staged()[0].error).toBeNull();
+      expect((window as any).__cycHeicDecoder).toHaveBeenCalledTimes(2);
     } finally {
       delete (window as any).__cycHeicDecoder;
     }

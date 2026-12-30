@@ -19,7 +19,7 @@ import type {CycReplyTo} from '../../../types';
 import {openMenu, openSheet, type CycMenuItem} from '../../../components/popupMenu';
 import {touchCapable} from '@/shared/capabilities';
 import {WebAudioClip} from '../../../audio/webAudioClip';
-import {isHeic, heicToJpegForUpload, typedHeic} from '@/features/media/heic';
+import {HeicUnconvertible, isHeic, heicToJpegForUpload, typedHeic} from '@/features/media/heic';
 import {blobKey, canPreview, dpr, previewOf} from '@/features/media/preview';
 import {cyclog} from '@/shared/logging';
 import {toast} from '../../../components/widgets';
@@ -109,8 +109,9 @@ export type ComposerBlocksDeps = {
 
   applyPlaceholder(text: string): void;
   onStage?: (file: File, onProgress: (ratio: number) => void) => Promise<unknown>;
-  // The open chat's engine converts HEIC itself: a picked HEIC stays as it is.
-  engineTakesHeic?: () => boolean;
+  // Whether the open chat's engine converts HEIC itself (a picked HEIC then
+  // stays as it is); undefined while that engine has not said (offline).
+  engineTakesHeic?: () => boolean | undefined;
   onJumpToReply?: (replyTo: CycReplyTo) => void;
 };
 
@@ -703,9 +704,22 @@ export function createComposerBlocks(deps: ComposerBlocksDeps) {
   // the picker path has always shown) while the decode runs; a decode failure
   // marks the chip failed with a retry that re-runs the conversion, so a raw
   // undecodable .heic is never uploaded behind the user's back.
+  // Whether this HEIC is converted here, now: only for an engine known not to
+  // convert HEIC (it said so in its hello). One that does, or one not heard
+  // from yet, keeps the original; the send's chokepoint decides for good.
+  // Without the dependency (an embedding with no engine) it converts, as ever.
+  const convertsHere = () => (engineTakesHeic ? engineTakesHeic() === false : true);
+  let unconvertibleToldAt = -Infinity;
   const convertThenUpload = (st: Staged, source: File, render = true) => {
     st.error = null;
-    st.retry = () => convertThenUpload(st, source);
+    // A tap on a failed chip decides again: the engine may say "heic" by now.
+    st.retry = () => {
+      if (convertsHere()) return convertThenUpload(st, source);
+      st.retry = undefined;
+      st.error = null;
+      converting.delete(source);
+      beginUploadAndDims(st);
+    };
     converting.add(source);
     if (render) renderBlocks();
     heicToJpegForUpload(source).then(
@@ -716,6 +730,16 @@ export function createComposerBlocks(deps: ComposerBlocksDeps) {
       },
       (e: unknown) => {
         st.error = e instanceof Error ? e : new Error('HEIC conversion failed');
+        // Neither this browser nor this engine converts HEIC: said once per
+        // pick, not once per photo of it.
+        if (e instanceof HeicUnconvertible && performance.now() - unconvertibleToldAt > 4000) {
+          unconvertibleToldAt = performance.now();
+          toast(
+            "This browser can't convert HEIC photos and this chat's engine doesn't either. " +
+              'Update the engine, or send them as JPEG.',
+            6000
+          );
+        }
         renderBlocks();
       }
     );
@@ -751,7 +775,7 @@ export function createComposerBlocks(deps: ComposerBlocksDeps) {
     // (or its plain tile, in a browser that cannot decode HEIC). Any other
     // engine gets the JPEG made here, as before; the send's chokepoint
     // (attachSend) decides again against the engine it actually goes to.
-    if (isHeic(file) && !engineTakesHeic?.()) convertThenUpload(st, file, false);
+    if (isHeic(file) && convertsHere()) convertThenUpload(st, file, false);
     else beginUpload(st);
     return block;
   };

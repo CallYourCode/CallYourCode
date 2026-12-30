@@ -58,9 +58,10 @@ type ComposerOptions = {
   ) => void | SendSettled | Promise<void | SendSettled>;
 
   onStage?: (file: File, onProgress: (ratio: number) => void) => Promise<unknown>;
-  // The open chat's engine converts HEIC itself (its `can` list says "heic"):
-  // a staged HEIC stays the original, uploaded as it is.
-  engineTakesHeic?: () => boolean;
+  // Whether the open chat's engine converts HEIC itself (its `can` list says
+  // "heic"; a staged HEIC then stays the original); undefined while it has not
+  // said (not connected, or its hello not in).
+  engineTakesHeic?: () => boolean | undefined;
   onVoiceStart?: () => void;
 
   onVoiceEnd?: (how: 'release' | 'interrupted') => void;

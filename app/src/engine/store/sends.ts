@@ -638,6 +638,17 @@ export function engineCan(sessionId: string, feature: string): boolean {
   return !!owner?.client.can(feature);
 }
 
+// What the session's engine said about `feature`, or undefined while it has
+// not said anything yet: not connected, or connected and its hello burst (the
+// `can` frame, then `host`, which settles the hello) not in. engineCan's false
+// cannot tell "an engine that cannot" from "an engine not heard from".
+export function engineSays(sessionId: string, feature: string): boolean | undefined {
+  const s = sessions.get(sessionId);
+  const owner = s && connOf(s.engineKey);
+  if (!owner || owner.state !== 'connected' || !owner.helloSettled) return undefined;
+  return owner.client.can(feature);
+}
+
 export function voiceEngineHealthy(sessionId: string | null): boolean {
   if (!sessionId) return true;
   const s = sessions.get(sessionId);

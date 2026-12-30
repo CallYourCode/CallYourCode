@@ -972,6 +972,7 @@ export {
   withdrawSend,
   removeFailedSend,
   engineCan,
+  engineSays,
   voiceEngineHealthy
 } from './store/sends';
 export {

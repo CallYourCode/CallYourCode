@@ -118,9 +118,39 @@ async function heic2anyDecode(blob: Blob): Promise<Blob> {
   return Array.isArray(out) ? out[0] : out;
 }
 
+// No converter on this page: the browser cannot decode HEIC itself, and the
+// fallback cannot run here. The send says so and what to do (attachSend).
+export class HeicUnconvertible extends Error {
+  constructor() {
+    super("this browser can't convert HEIC photos");
+    this.name = 'HeicUnconvertible';
+  }
+}
+
+// heic2any evaluates generated code, which the app's served policy forbids
+// (script-src 'self' blob:, no 'unsafe-eval'; server/src/platform/static.ts).
+// Called anyway, it threw an EvalError outside its own promise, which then
+// never settled, and the conversion sat on the shared full-resolution queue
+// for good: no picture after it previewed and the send stayed "preparing"
+// (scratchpad/photo-batch/final/heic-r2-1-repro). So it is only asked where
+// evaluation is actually allowed. The one-line probe is the same operation
+// heic2any needs, asked once per page, and only once a native decode failed.
+let evalAllowed: boolean | null = null;
+function canEvaluate(): boolean {
+  if (evalAllowed === null) {
+    try {
+      evalAllowed = new Function('return true')() === true;
+    } catch {
+      evalAllowed = false;
+    }
+  }
+  return evalAllowed;
+}
+
 // Strategy order: the test override first (a fake decoder the tests inject),
 // then the native platform decode (fast, no WASM), then heic2any as the
-// fallback for browsers that cannot decode HEIC natively.
+// fallback for browsers that cannot decode HEIC natively, where the page may
+// evaluate code; else a definite HeicUnconvertible, never a wait.
 async function decode(blob: Blob): Promise<Blob> {
   const override = decoderOverride();
   if (override) return override(blob);
@@ -128,7 +158,13 @@ async function decode(blob: Blob): Promise<Blob> {
   const native = await nativeDecode(blob);
   if (native) return native;
 
+  if (!canEvaluate()) throw new HeicUnconvertible();
   return heic2anyDecode(blob);
+}
+
+// Tests only: forget the probe's answer.
+export function __resetHeicProbe(): void {
+  evalAllowed = null;
 }
 
 async function convertHeicToJpeg(file: File): Promise<File> {
