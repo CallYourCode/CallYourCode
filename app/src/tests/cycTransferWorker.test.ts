@@ -1959,6 +1959,35 @@ describe('big files: the cap, the preparing phase, the cancel', () => {
     expect(vi.mocked(clipVault.park)).toHaveBeenCalledTimes(1);
   });
 
+  // Fifty-three photos hashed at once held a 4 MiB slice each in the tab; one
+  // file at a time, in the order sent, holds one.
+  test('attachments are hashed one file at a time, in the order they were sent', async () => {
+    bubble('own-turn');
+    const open = deferred<void>();
+    const held = {size: 3 * 4 * 1024 * 1024, type: 'image/jpeg', reads: 0} as unknown as Blob & {
+      reads: number;
+    };
+    (held as unknown as {slice: Blob['slice']}).slice = () => {
+      held.reads++;
+      return {size: 16, arrayBuffer: () => open.promise.then(() => new Uint8Array(16).buffer)} as Blob;
+    };
+    const next = sizedBlob(3 * 4 * 1024 * 1024);
+    enqueue(held, {key: 'k-t1', sessionId: SID, kind: 'upload', ownerCid: 'own-turn'});
+    enqueue(next, {key: 'k-t2', sessionId: SID, kind: 'upload', ownerCid: 'own-turn'});
+    await flush();
+    expect(vi.mocked(clipVault.park)).toHaveBeenCalledTimes(2);
+    expect(held.reads, 'the first file is being hashed').toBe(1);
+    expect(next.reads, 'the second waits for the first hash').toBe(0);
+    open.resolve();
+    await enqueued('k-t1');
+    await enqueued('k-t2');
+    expect(store.get('k-t1')?.state).toBe('queued');
+    expect(store.get('k-t2')?.state).toBe('queued');
+    expect(held.reads).toBe(3);
+    expect(next.reads).toBe(3);
+    expect(rows.all().map((r) => r.key)).toEqual(['k-t1', 'k-t2']);
+  });
+
   test('the vault refusing the copy fails the attachment with that reason, before any hash', async () => {
     const m = bubble('own-q');
     vi.mocked(clipVault.park).mockResolvedValueOnce(null);

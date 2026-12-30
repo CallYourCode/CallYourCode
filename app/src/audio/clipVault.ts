@@ -107,12 +107,108 @@ export async function list(): Promise<ParkedClip[]> {
   return store.getAll();
 }
 
+/* The vault's writes (parks and releases) go to disk in order, one IndexedDB
+ * transaction at a time, and each transaction carries every write that was
+ * asked for while the one before it ran, up to GROUP_BYTES of parked bytes (a
+ * bigger file goes alone). WebKit runs a database's read-write transactions
+ * one at a time in the order they were created, and each costs a round trip
+ * through the page's main thread besides its bytes: one transaction per file
+ * of a 53-photo send queued every later write of the page (the composition row
+ * a Cancel or a newly picked photo writes, the send's intent row) behind all
+ * fifty-three, seconds on a phone, and a reload in that time brought back
+ * cancelled photos and lost new ones (scratchpad/photo-batch/final/
+ * durability-1-repro). Here a write made meanwhile waits for at most the one
+ * group in flight, and a batch of photos is parked in a few transactions, not
+ * one per file. A park whose `signal` is aborted before its group is made is
+ * left out (false: nothing was copied); a group whose every park is aborted
+ * while it is written is aborted with them, so what is queued behind it goes
+ * next. */
+const GROUP_BYTES = 8 * 1024 * 1024;
+type ParkOp = {put: ParkedClip; signal?: AbortSignal; done: (r: string | null | false) => void};
+type DelOp = {del: string; done: () => void};
+type Op = ParkOp | DelOp;
+type Group = {ops: Op[]; tx: IDBTransaction | null};
+const queue: Op[] = [];
+let group: Group | null = null;
+
+const letGo = (op: Op): boolean => 'put' in op && !!op.signal?.aborted;
+
+function nextGroup(): void {
+  if (group || !queue.length) return;
+  const ops: Op[] = [];
+  let bytes = 0;
+  while (queue.length) {
+    const op = queue[0];
+    if (letGo(op)) {
+      queue.shift();
+      (op as ParkOp).done(false);
+      continue;
+    }
+    const b = 'put' in op ? op.put.bytes : 0;
+    if (ops.length && bytes + b > GROUP_BYTES) break;
+    queue.shift();
+    ops.push(op);
+    bytes += b;
+  }
+  if (!ops.length) return;
+  const g: Group = (group = {ops, tx: null});
+  void writeGroup(g, bytes).finally(() => {
+    group = null;
+    nextGroup();
+  });
+}
+
+async function writeGroup(g: Group, bytes: number): Promise<void> {
+  let ok = false;
+  try {
+    // the room a park makes, once for the whole group
+    if (bytes) await store.sweep(bytes);
+    const live = g.ops.filter((op) => !letGo(op));
+    if (live.length) {
+      ok =
+        (await store.tx<unknown>('readwrite', (s) => {
+          g.tx = s.transaction ?? null;
+          let last!: IDBRequest;
+          for (const op of live) last = 'put' in op ? s.put(op.put) : s.delete(op.del);
+          return last;
+        })) !== null;
+    }
+  } catch (e) {
+    cyclog('clip.vault.park-threw', {writes: g.ops.length, err: e});
+  }
+  for (const op of g.ops) {
+    if ('del' in op) op.done();
+    else if (letGo(op) && !ok) op.done(false);
+    else op.done(ok ? op.put.key : null);
+  }
+}
+
+// A park let go while its group is written: the group goes too once every
+// park in it is let go.
+function abortIfAllLetGo(): void {
+  const g = group;
+  if (!g?.tx || !g.ops.every(letGo)) return;
+  try {
+    g.tx.abort();
+  } catch {
+    // it finished already
+  }
+}
+
+// The key once the clip is on disk; null when IndexedDB refused it; false when
+// its `signal` was aborted first (nothing was copied).
 export async function park(
-  rec: Omit<ParkedClip, 'bytes' | 'tries'> & {tries?: number}
-): Promise<string | null> {
+  rec: Omit<ParkedClip, 'bytes' | 'tries'> & {tries?: number},
+  opts: {signal?: AbortSignal} = {}
+): Promise<string | null | false> {
   try {
     const full: ParkedClip = {...rec, bytes: rec.blob.size, tries: rec.tries ?? 0};
-    const ok = await store.put(full);
+    opts.signal?.addEventListener('abort', abortIfAllLetGo, {once: true});
+    const ok = await new Promise<string | null | false>((done) => {
+      queue.push({put: full, signal: opts.signal, done});
+      nextGroup();
+    });
+    if (ok === false) return false;
     if (ok === null) {
       cyclog('clip.vault.park-failed', {
         cid: rec.cid,
@@ -166,7 +262,10 @@ export async function release(
     });
     return false;
   }
-  await store.del(key);
+  await new Promise<void>((done) => {
+    queue.push({del: key, done});
+    nextGroup();
+  });
   cyclog('clip.vault.released', {key, ...fields, why});
   return true;
 }

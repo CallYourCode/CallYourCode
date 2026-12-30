@@ -263,7 +263,12 @@ async function onNotice(n: Notice): Promise<void> {
 // its cleanup on every path: claim (the queue holds the row), then landed (its
 // transaction committed), aborted (it failed: nothing it wrote is on disk), or
 // dropped (it will never be written: the row went, or its gate failed, while
-// it waited).
+// it waited). A row removed while its first write waited is erased in a
+// transaction created at the removal, and `withdrawn` runs in it: what the
+// claim kept on disk for the row (the box's composition) is put back as it is
+// without it in that same transaction, the first one the removal makes. A
+// Cancel during the files' parking is on disk as soon as the IndexedDB writes
+// already queued are, not after the later ones the cancel itself starts.
 export type Alongside = {
   stores: string[];
   run: (tx: IDBTransaction) => void;
@@ -271,6 +276,7 @@ export type Alongside = {
   landed?: () => void;
   aborted?: () => void;
   dropped?: () => void;
+  withdrawn?: {stores: string[]; run: (tx: IDBTransaction) => void};
 };
 
 // The row goes to disk after `after` settles: a send's row is written only
@@ -339,9 +345,17 @@ function save(i: Intent, after?: Promise<unknown>, alongside?: Alongside): Promi
   return p;
 }
 
-function erase(id: string, engineKey: string): void {
+function erase(id: string, engineKey: string, withdrawn?: Alongside): void {
   writes.delete(id);
-  void transactionOn(INTENTS, 'readwrite', (s) => s.delete(id)).then(() => {
+  const along = withdrawn?.withdrawn;
+  void transactionOn(
+    along ? [INTENTS, ...along.stores] : INTENTS,
+    'readwrite',
+    (s, tx) => {
+      along?.run(tx);
+      return s.delete(id);
+    }
+  ).then(() => {
     announce({t: 'gone', id, engineKey});
   });
 }
@@ -351,6 +365,13 @@ function erase(id: string, engineKey: string): void {
 // row is on disk would otherwise lose the message with nothing to show for it.
 export function committed(id: string): Promise<boolean> {
   return writes.get(id) ?? Promise.resolve(false);
+}
+
+// True while the row's first write waits on its gate (a send-files intent
+// waiting for its files to be parked) or is still being written: nothing it
+// names is on disk with it yet.
+export function awaitingFirstWrite(id: string): boolean {
+  return gated.has(id);
 }
 
 // A row read from disk joins the copy held here. A row in flight on disk
@@ -585,7 +606,7 @@ export function remove(id: string): boolean {
   const along = gatedAlongside.get(id);
   gatedAlongside.delete(id);
   along?.dropped?.();
-  erase(id, row?.engineKey ?? '');
+  erase(id, row?.engineKey ?? '', along);
   if (!row) return false;
   live.delete(id);
   seqOf.delete(id);

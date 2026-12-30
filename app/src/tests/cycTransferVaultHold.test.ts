@@ -76,15 +76,18 @@ describe('outgoing attachments in the clip vault', () => {
     await vi.waitFor(() => expect(dbOf('clips').has('f1')).toBe(true));
     expect(dbOf('transfers').has('f1'), 'file 1 row is not written while it hashes').toBe(false);
 
-    // file 2 (70 MB) of the same message parks: 140 MB is over the 120 MB cap
+    // file 2 (70 MB) of the same message parks: 140 MB is over the 120 MB cap.
+    // (Its hash waits for file 1's: one file is hashed at a time.)
     enqueue(bigBlob(70 * MB), {key: 'f2', sessionId: sid, kind: 'upload', ownerCid: 'm1'});
-    expect(await enqueued('f2')).toBe(true);
-    expect(dbOf('clips').has('f2')).toBe(true);
+    await vi.waitFor(() => expect(dbOf('clips').has('f2')).toBe(true));
     expect(dbOf('clips').has('f1'), "file 1's bytes were evicted by its sibling's park").toBe(true);
 
     open();
     expect(await enqueued('f1')).toBe(true);
+    expect(await enqueued('f2')).toBe(true);
     expect(dbOf('transfers').has('f1')).toBe(true);
+    expect(dbOf('transfers').has('f2')).toBe(true);
+    expect(dbOf('clips').has('f2')).toBe(true);
     expect((await clipVault.get('f1'))?.bytes).toBe(70 * MB);
     unhold();
   });

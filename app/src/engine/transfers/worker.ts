@@ -256,9 +256,19 @@ const enqueuingOwner = new Map<
 // message left to move these bytes for. A voice note is never abandoned here:
 // its cancel waits for the row and hands the recording back to the composer.
 const abandoned = new Set<string>();
+// Aborted as its key is abandoned: a park still waiting for the vault is not
+// written at all (clipVault.park's signal).
+const letGo = new Map<string, AbortController>();
+function letGoOf(key: string): AbortSignal {
+  let c = letGo.get(key);
+  if (!c) letGo.set(key, (c = new AbortController()));
+  return c.signal;
+}
 function abandonEnqueuing(owner: string): void {
   for (const [key, o] of enqueuingOwner) {
-    if (o.owner === owner && o.kind === 'upload') abandoned.add(key);
+    if (o.owner !== owner || o.kind !== 'upload') continue;
+    abandoned.add(key);
+    letGo.get(key)?.abort();
   }
 }
 export function isEnqueuing(key: string): boolean {
@@ -475,6 +485,7 @@ export function enqueue(
       enqueuing.delete(key);
       enqueuingOwner.delete(key);
       abandoned.delete(key);
+      letGo.delete(key);
       paintPrep(meta.sessionId, owner);
     });
   enqueuing.set(key, written);
@@ -499,26 +510,46 @@ export function enqueue(
     return false;
   }
 
+  // The owner went away (cancelled, or a sibling refused) while this file
+  // waited, parked or hashed.
+  function gone(): boolean {
+    return abandoned.has(key) || (!!meta.ownerCid && ownerRefused(meta.ownerCid));
+  }
+
   async function parkAndWrite(): Promise<boolean> {
-    const parked = await clipVault.park({
-      key,
-      cid: owner,
-      sessionId: meta.sessionId,
-      blob,
-      mime,
-      durationS: meta.durationS,
-      replyTo: meta.replyTo,
-      ts: meta.ts ?? Date.now(),
-      // Parked by the transfer: the composer's recovery sweep (which puts
-      // unclaimed recordings back in the box after a reload) leaves it alone,
-      // whatever the kind; the transfer row resumes it instead.
-      transfer: true,
-      // And an attachment's bytes belong to a message row, never a recording.
-      ...(meta.kind === 'upload' ? {attachment: true} : {})
-    });
-    if (abandoned.has(key) || (meta.ownerCid && ownerRefused(meta.ownerCid)))
-      return abandon('park');
-    if (parked === null && meta.kind === 'upload') {
+    const attachment = meta.kind === 'upload';
+    const parked = await clipVault.park(
+      {
+        key,
+        cid: owner,
+        sessionId: meta.sessionId,
+        blob,
+        mime,
+        durationS: meta.durationS,
+        replyTo: meta.replyTo,
+        ts: meta.ts ?? Date.now(),
+        // Parked by the transfer: the composer's recovery sweep (which puts
+        // unclaimed recordings back in the box after a reload) leaves it alone,
+        // whatever the kind; the transfer row resumes it instead.
+        transfer: true,
+        // And an attachment's bytes belong to a message row, never a recording.
+        ...(attachment ? {attachment: true} : {})
+      },
+      // An attachment let go before the vault wrote it is not copied at all.
+      attachment ? {signal: letGoOf(key)} : {}
+    );
+    if (parked === false) {
+      cyclog('transfer.enqueue-abandoned', {
+        key,
+        owner,
+        session: meta.sessionId,
+        step: 'queued',
+        why: 'the message was discarded or refused before this file was copied; nothing was parked'
+      });
+      return false;
+    }
+    if (gone()) return abandon('park');
+    if (parked === null && attachment) {
       // IndexedDB refused the copy (a full disk, a quota, private mode): there
       // is nothing a transfer could read back, so the file is refused here with
       // that reason rather than hashed and then found missing.
@@ -529,10 +560,10 @@ export function enqueue(
       );
       return false;
     }
-    const sha256 = await sha256hex(blob, () => abandoned.has(key));
-    if (sha256 === null || abandoned.has(key) || (meta.ownerCid && ownerRefused(meta.ownerCid))) {
-      return abandon('hash');
-    }
+    // An attachment is hashed in its turn (hashTurns), a voice note at once.
+    const hash = () => (gone() ? Promise.resolve(null) : sha256hex(blob, gone));
+    const sha256 = attachment ? await hashTurns(hash) : await hash();
+    if (sha256 === null || gone()) return abandon('hash');
     const ok = await rows.put(rowOf(sha256));
     cyclog('transfer.enqueued', {
       key,
@@ -546,6 +577,24 @@ export function enqueue(
     return ok;
   }
 }
+
+// One step at a time, in the order asked: each run starts once the one before
+// it settled, whatever its outcome.
+function turns(): <T>(run: () => Promise<T>) => Promise<T> {
+  let last: Promise<unknown> = Promise.resolve();
+  return <T>(run: () => Promise<T>): Promise<T> => {
+    const mine = last.then(run, run);
+    last = mine.then(
+      (): undefined => undefined,
+      (): undefined => undefined
+    );
+    return mine;
+  };
+}
+
+// Attachments are hashed one file at a time, in the order they were sent: the
+// hash reads 4 MB slices, and fifty files hashed at once held a slice each.
+const hashTurns = turns();
 
 // A file of this message was refused for good: its other files have nothing
 // left to move for.
@@ -602,12 +651,20 @@ export function wake(): void {
   pump();
 }
 
+// Whether a row may move yet, as its send path says (attachSend: once its
+// message's intent row is past its first write). Every row may, unless one says.
+let mayMove: (row: TransferRow) => boolean = () => true;
+export function gate(fn: (row: TransferRow) => boolean): void {
+  mayMove = fn;
+}
+
 function pump(): void {
   for (const row of rows.all()) {
     if (active.size >= MAX_ACTIVE) break;
     if (row.state !== 'queued') continue;
     if (active.has(row.key)) continue;
     if (backoffTimers.has(row.key)) continue; // waiting out a transient failure
+    if (!mayMove(row)) continue; // its message is not on disk yet: it wakes us
     if (!clientFor(row.sessionId)) continue; // its engine is not connected: sleep
     active.add(row.key);
     void runTransfer(row.key).finally(() => {
@@ -1139,8 +1196,10 @@ export function __resetForTest(): void {
   active.clear();
   enqueuingOwner.clear();
   abandoned.clear();
+  letGo.clear();
   resultHandlers.clear();
   hydration = null;
+  mayMove = () => true;
 }
 
 // The vault keys a transfer still needs, so the clipVault sweeper (holding)

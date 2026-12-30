@@ -93,6 +93,7 @@ vi.mock('../engine/transfers/worker', () => ({
     }
   ),
   wake: vi.fn(),
+  gate: vi.fn(),
   onResult: vi.fn((fn: (row: import('../engine/transfers/rows').TransferRow) => void) => {
     shared.resultHandlers.push(fn);
     return () => {};
@@ -109,6 +110,8 @@ vi.mock('../engine/transfers/worker', () => ({
 
 import * as transfers from '../engine/transfers/worker';
 const {vault, previews, rows, resultHandlers, enqueuing} = shared;
+// What attachSend told the worker about when a row may move (at import).
+const mayMove = vi.mocked(transfers.gate).mock.calls[0]?.[0];
 
 import * as intents from '../engine/intents';
 import type {SendPayload} from '../engine/intents';
@@ -116,6 +119,7 @@ import * as drain from '../engine/sync/drain';
 import * as sync from '../engine/sync';
 import {conns, renderSubs, sessions, type Conn} from '../engine/store/registry';
 import {
+  dropUncommittedUploads,
   isLocalTransferKey,
   restoreLocalPreview,
   sendAttachments,
@@ -279,6 +283,41 @@ describe('attachments over the transfer queue', () => {
     });
     return {id, a, b};
   }
+
+  // A file that moved before its message's intent row reached disk, in a tab
+  // that then went, was an upload no message names: a reload while 50 photos
+  // parked left 19 finished uploads for a message that came back as a draft
+  // (scratchpad/photo-batch/overlap/verifier, r6-50plus3-early-noread-200).
+  test("an attachment's rows move only once its intent row is past its first write", async () => {
+    expect(mayMove, 'attachSend gates the worker').toBeTypeOf('function');
+    const {id} = sendTwo();
+    const cid = (s.messages.find((x) => x.id === id) as CycEngineMessage).cid!;
+    const row = rows.get('k-a')!;
+    expect(intents.awaitingFirstWrite(cid)).toBe(true);
+    expect(mayMove!(row), 'its intent row is not written yet').toBe(false);
+    vi.mocked(transfers.wake).mockClear();
+    await intents.committed(cid);
+    await flush();
+    expect(intents.awaitingFirstWrite(cid)).toBe(false);
+    expect(mayMove!(row)).toBe(true);
+    expect(vi.mocked(transfers.wake)).toHaveBeenCalled();
+    // a row no intent names (a page that went before its send was written) never moves
+    expect(mayMove!({...row, key: 'k-x', ownerCid: 'no-such-send'})).toBe(false);
+    // voice notes and rows of no message are not this gate's
+    expect(mayMove!({...row, kind: 'user-audio', ownerCid: undefined})).toBe(true);
+  });
+
+  test('taking the drain lease drops the rows of a send whose intent never reached disk', async () => {
+    const {id} = sendTwo();
+    const cid = (s.messages.find((x) => x.id === id) as CycEngineMessage).cid!;
+    const now = Date.now();
+    for (const key of ['k-old1', 'k-old2']) {
+      rows.set(key, {...rows.get('k-a')!, key, blobKey: key, ownerCid: 'cid-of-a-page-that-went', createdAt: now});
+    }
+    dropUncommittedUploads();
+    expect(vi.mocked(transfers.cancel).mock.calls).toEqual([['cid-of-a-page-that-went']]);
+    expect(intents.get(cid), 'this page\'s own send is untouched').toBeDefined();
+  });
 
   test('the press makes one bubble, one intent and N transfer rows, and sends no wire', async () => {
     const {id} = sendTwo();

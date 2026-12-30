@@ -173,6 +173,49 @@ transfers.onResult((row) => {
   drain.kick(intents.engineKeyOfSessionId(row.sessionId));
 });
 
+// An attachment's file moves to the engine only once its message's intent row
+// is past its first write: the row is written after every file is parked, and
+// a file that moved before it, in a tab that then went, was an upload no
+// message names (a reload while 50 photos parked: 19 finished uploads for a
+// message that came back as a draft, scratchpad/photo-batch/overlap/verifier).
+// A first write that failed leaves the send in this page's memory, and it
+// moves from there as before.
+transfers.gate(
+  (row) =>
+    row.kind !== 'upload' ||
+    !row.ownerCid ||
+    (!!intents.get(row.ownerCid) && !intents.awaitingFirstWrite(row.ownerCid))
+);
+
+// Transfer rows of an attachment send whose intent row never reached disk:
+// the page that sent it went while its files were still being parked. The
+// box's composition row still holds those files (the send's own transaction
+// is what takes them out of it), so they come back as a draft; these rows are
+// that send's second copies, and moving them would upload files no message
+// names. They go with their parked bytes, as a cancel's do. Asked when this
+// tab takes the drain lease, once every intent and row on disk is read: a send
+// of this page has its intent in memory from the tap, and a row another tab
+// writes later is not read here.
+export function dropUncommittedUploads(): void {
+  const owners = new Set<string>();
+  for (const r of transfers.allRows()) {
+    if (r.kind === 'upload' && r.ownerCid && !intents.get(r.ownerCid)) owners.add(r.ownerCid);
+  }
+  for (const cid of owners) {
+    cyclog('attach.uncommitted-dropped', {
+      cid,
+      files: transfers.allRows().filter((r) => r.ownerCid === cid).length,
+      why:
+        'no intent row names these transfers: their send never reached disk (the page went while ' +
+        'its files were parked), and its files are back in the box as a draft'
+    });
+    transfers.cancel(cid);
+  }
+}
+drain.onLeaseRead(() => {
+  void transfers.hydrateTransfers().then(dropUncommittedUploads);
+});
+
 function isImage(mime: string): boolean {
   return mime.startsWith('image/');
 }
@@ -341,6 +384,8 @@ export function sendAttachments(sessionId: string, opts: AttachSendOpts): string
       },
       {after: Promise.all(keys.map((k) => transfers.enqueued(k))), alongside: opts.alongside}
     );
+    // The rows move once the intent's first write is done (the gate above).
+    void intents.committed(cid).then(() => transfers.wake());
     cyclog('attach.queued', {
       cid,
       session: sessionId,

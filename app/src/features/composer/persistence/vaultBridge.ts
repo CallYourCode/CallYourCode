@@ -135,34 +135,56 @@ export function createComposerVaultBridge(deps: {box(): ComposerBoxHandle}) {
     if (held.length) stagedFor.set(owner, held);
     while (stagedFor.size > MAX_STAGED) stagedFor.delete(stagedFor.keys().next().value as string);
 
-    const text = box().getDraft();
+    textToSave.set(owner, box().getDraft());
+    if (textSaveAsked) return;
+    textSaveAsked = true;
     withDraftLock(() => {
+      textSaveAsked = false;
+      const asked = [...textToSave];
+      textToSave.clear();
       const current = tryReadDrafts();
       if (!current) return;
-      const previous = current[owner];
-      if (text === (previous?.text ?? '')) {
-        if (previous) drafts[owner] = previous;
-        else delete drafts[owner];
-        return;
-      }
-      if (text) {
-        // Resetting to zero at the safe-integer edge keeps every persisted
-        // revision readable. Identity also includes text, so this reset never
-        // makes an earlier dispatched draft equal to the new one.
-        const revision =
-          previous && previous.revision === Number.MAX_SAFE_INTEGER
-            ? 0
-            : (previous?.revision ?? -1) + 1;
-        const saved = {text, revision};
-        current[owner] = saved;
-        if (!writeDrafts(current)) return;
-        drafts[owner] = saved;
-      } else {
-        delete current[owner];
-        if (!writeDrafts(current)) return;
-        delete drafts[owner];
-      }
+      for (const [owner, text] of asked) saveText(current, owner, text);
     });
+  };
+  /* Text saves asked while one waits for the draft lock are that one save:
+   * when its turn comes it writes each chat's text as the box last held it.
+   * One lock request per keystroke queued them all, each waiting for a turn of
+   * the page's main thread; while a send's photos were being prepared those
+   * turns came 100-200 ms apart, and a reload 300 ms after typing found the
+   * last words missing (27 asked, 18 granted;
+   * scratchpad/photo-batch/final/durability-2-diagnose). */
+  const textToSave = new Map<string, string>();
+  let textSaveAsked = false;
+  const saveText = (current: Drafts, owner: string, text: string) => {
+    const previous = current[owner];
+    // a write that fails leaves this chat's entry as it was for the next one
+    const undo = () => {
+      if (previous) current[owner] = previous;
+      else delete current[owner];
+    };
+    if (text === (previous?.text ?? '')) {
+      if (previous) drafts[owner] = previous;
+      else delete drafts[owner];
+      return;
+    }
+    if (text) {
+      // Resetting to zero at the safe-integer edge keeps every persisted
+      // revision readable. Identity also includes text, so this reset never
+      // makes an earlier dispatched draft equal to the new one.
+      const revision =
+        previous && previous.revision === Number.MAX_SAFE_INTEGER
+          ? 0
+          : (previous?.revision ?? -1) + 1;
+      const saved = {text, revision};
+      current[owner] = saved;
+      if (!writeDrafts(current)) return undo();
+      drafts[owner] = saved;
+    } else {
+      delete current[owner];
+      if (!writeDrafts(current)) return undo();
+      delete drafts[owner];
+    }
   };
 
   const loadDraft = (id: string | null) => {
@@ -636,6 +658,38 @@ export function createComposerVaultBridge(deps: {box(): ComposerBoxHandle}) {
       dropped: () => {
         if (t.state === 'owed' || t.state === 'aborted') endOwed(t, 'dropped');
         else if (t.state === 'committing') t.state = 'dropped';
+      },
+      // In the transaction that erases its never-written row, created at the
+      // cancel (after `dropped`): the row as the cancel leaves it, the box and
+      // every send still owed from it, without this one's blocks. The write
+      // endOwed asks for goes after the reads and sweep of a full save, behind
+      // every write made meanwhile (the cancel's own transfer cleanup); a
+      // reload 200 ms after a Cancel of 53 photos still parking found them
+      // all in the box again (scratchpad/photo-batch/final/durability-1-repro).
+      // (Only the composition row and the intents it reads are in scope: the
+      // vault's parks in flight do not hold it up where IndexedDB lets
+      // transactions over other stores run beside it.)
+      withdrawn: {
+        stores: [COMPOSITIONS],
+        run: (tx) => {
+          if (t.state !== 'dropped') return;
+          onDisk.delete(id);
+          bumpRow(id);
+          composerVault.afterIntentReads(tx, committingCids(id), (found) => {
+            const absent = committingCids(id).filter((c) => !found.has(c));
+            const stored = storedNow(heldFor(id, undefined, new Set(absent)));
+            if (stored.length) {
+              tx.objectStore(COMPOSITIONS).put({
+                sessionId: id,
+                blocks: stored,
+                bytes: stored.reduce((n, b) => n + (b.kind === 'attach' ? b.file.size : 0), 0),
+                ts: Date.now()
+              });
+            } else {
+              tx.objectStore(COMPOSITIONS).delete(id);
+            }
+          });
+        }
       }
     };
   };

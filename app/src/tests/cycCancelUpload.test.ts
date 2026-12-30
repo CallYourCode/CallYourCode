@@ -95,6 +95,7 @@ vi.mock('../engine/transfers/worker', () => ({
     }
   ),
   wake: vi.fn(),
+  gate: vi.fn(),
   onResult: vi.fn(() => () => {}),
   rowOf: (key: string) => shared.rows.get(key),
   isEnqueuing: (key: string) => shared.parks.has(key),

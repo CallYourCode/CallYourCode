@@ -54,16 +54,75 @@ export function get(key: string): TransferRow | undefined {
   return live.get(key);
 }
 
-// True once the row's write completed.
+// The rows go to disk in groups, one transaction at a time: every put and
+// remove asked for while one is being written goes in the next, each row as it
+// is when that one starts (a row removed by then is deleted). A transfer puts
+// its row on every chunk answer and a batch of photos writes a row per file,
+// and WebKit runs the read-write transactions of a database one at a time in
+// the order they were created, each with a round trip through the page's main
+// thread: a transaction per write queued every other write of the page (the
+// composition row a Cancel or a new photo writes, an intent row) behind all of
+// them.
+const dirty = new Set<string>();
+let writing: Promise<boolean> | null = null;
+let following: Promise<boolean> | null = null;
+// The group in flight: its keys and its transaction, so that a group whose
+// every row was removed meanwhile (a cancelled send's rows) is aborted rather
+// than waited for, its keys written again (as deleted) in the next group.
+let inFlight: {keys: string[]; tx: IDBTransaction | null} | null = null;
+
+function writeDirty(): Promise<boolean> {
+  const keys = [...dirty];
+  dirty.clear();
+  const group: {keys: string[]; tx: IDBTransaction | null} = {keys, tx: null};
+  inFlight = group;
+  const p = transactionOn<unknown>(TRANSFERS, 'readwrite', (s) => {
+    group.tx = s.transaction ?? null;
+    let last!: IDBRequest;
+    for (const k of keys) {
+      const row = live.get(k);
+      last = row ? s.put(row) : s.delete(k);
+    }
+    return last;
+  }).then((r) => r !== null);
+  writing = p;
+  void p.finally(() => {
+    if (writing === p) writing = null;
+    if (inFlight === group) inFlight = null;
+  });
+  return p;
+}
+
+function schedule(key: string): Promise<boolean> {
+  dirty.add(key);
+  if (following) return following;
+  if (!writing) return writeDirty();
+  const next = (): Promise<boolean> => {
+    following = null;
+    return writeDirty();
+  };
+  following = writing.then(next, next);
+  return following;
+}
+
+// True once a write carrying the row as it is now completed.
 export function put(row: TransferRow): Promise<boolean> {
   row.updatedAt = Date.now();
   live.set(row.key, row);
-  return transactionOn(TRANSFERS, 'readwrite', (s) => s.put(row)).then((r) => r !== null);
+  return schedule(row.key);
 }
 
 export function remove(key: string): void {
   live.delete(key);
-  void transactionOn(TRANSFERS, 'readwrite', (s) => s.delete(key));
+  void schedule(key);
+  const g = inFlight;
+  if (!g?.tx || g.keys.some((k) => live.has(k))) return;
+  for (const k of g.keys) dirty.add(k);
+  try {
+    g.tx.abort();
+  } catch {
+    // it finished already
+  }
 }
 
 export async function hydrate(): Promise<TransferRow[]> {

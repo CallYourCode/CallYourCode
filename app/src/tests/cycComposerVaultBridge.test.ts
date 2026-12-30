@@ -185,6 +185,43 @@ describe('composer vault sent-draft ordering', () => {
     });
   });
 
+  // A lock request per keystroke queued every save behind a turn of the main
+  // thread each; while a send's photos were being prepared a reload 300 ms
+  // after typing found the last words missing (27 asked, 18 granted;
+  // scratchpad/photo-batch/final/durability-2-diagnose).
+  test('keystrokes typed while the draft lock waits are one save, of the last text', async () => {
+    const grants: (() => void)[] = [];
+    const locks = {
+      request: vi.fn(
+        (_name: string, work: () => void | Promise<void>): Promise<void> =>
+          new Promise((done) => grants.push(() => done(work() as void)))
+      )
+    };
+    Object.defineProperty(navigator, 'locks', {configurable: true, value: locks});
+    const {createComposerVaultBridge} =
+      await import('../features/composer/persistence/vaultBridge');
+    const typing = box();
+    const vb = createComposerVaultBridge({box: () => typing});
+    vb.loadDraft('s1');
+    for (const text of ['w', 'wo', 'wor', 'words', 'words typed']) {
+      typing.setDraft(text);
+      vb.saveDraft();
+    }
+    expect(locks.request).toHaveBeenCalledTimes(1);
+    grants.shift()!();
+    expect(JSON.parse(localStorage.getItem('cyc-drafts') ?? '{}')).toEqual({
+      s1: {text: 'words typed', revision: 0}
+    });
+    // typed after that save ran: the next save
+    typing.setDraft('words typed while parking');
+    vb.saveDraft();
+    expect(locks.request).toHaveBeenCalledTimes(2);
+    grants.shift()!();
+    expect(JSON.parse(localStorage.getItem('cyc-drafts') ?? '{}')).toEqual({
+      s1: {text: 'words typed while parking', revision: 1}
+    });
+  });
+
   test('a failed durable read retains the sent draft and does not broadcast a clear', async () => {
     localStorage.setItem('cyc-drafts', JSON.stringify({s1: 'A'}));
     const {createComposerVaultBridge} =

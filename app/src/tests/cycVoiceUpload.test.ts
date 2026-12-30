@@ -14,6 +14,8 @@ vi.mock('../audio/clipVault', () => ({
 vi.mock('../engine/transfers/worker', () => ({
   enqueue: vi.fn((_blob: Blob, meta: {key: string}) => meta.key),
   wake: vi.fn(),
+  gate: vi.fn(),
+  allRows: vi.fn(() => []),
   onResult: vi.fn(),
   rowOf: vi.fn(() => undefined),
   isEnqueuing: vi.fn(() => false),

@@ -432,4 +432,45 @@ describe('the composition row against overlapping sends, at IndexedDB commit ord
     await settle();
     expect(rowNames()).toEqual(['A.JPG']);
   });
+
+  // WebKit runs every read-write transaction of the database one at a time in
+  // the order they were created. A Cancel while the send's files were still
+  // parking wrote the row without them only after a sweep read and behind the
+  // cancel's own cleanup writes; a reload 200 ms after the tap found all 53
+  // photos in the box again (scratchpad/photo-batch/final/durability-1-repro).
+  test('a cancel while its files park: the first transaction the cancel makes takes its photos out of the row', async () => {
+    const r = rig();
+    r.set(photos('A', 3));
+    await settle();
+    const a = r.send();
+    await settle();
+    expect(rowNames()).toEqual(['A0.JPG', 'A1.JPG', 'A2.JPG']);
+    // a file of the send being parked: its transaction is in flight
+    H.holdIf = () => true;
+    void H.transactionOn('clips', 'readwrite', (s) =>
+      (s as {put: (v: unknown) => unknown}).put({key: 'park-in-flight'}) as never
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    const [park] = H.pending();
+    const before = H.all.length;
+    r.cancel(a);
+    // the cancel's own cleanup (transfer rows, parked bytes), right after it
+    void H.transactionOn('clips', 'readwrite', (s) =>
+      (s as {delete: (k: string) => unknown}).delete('park-in-flight') as never
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    const first = H.all.filter((t) => t.n > before).sort((x, y) => x.n - y.n)[0];
+    expect(first.scope, 'the first write of the cancel').toContain('compositions');
+    H.holdIf = () => false;
+    H.release(park);
+    H.release(first);
+    // nothing after it has run: a reload now holds no cancelled photo
+    expect(H.all.filter((t) => t.n > first.n && t.state === 'committed')).toEqual([]);
+    expect(rowNames()).toBeNull();
+    for (const t of H.pending()) H.release(t);
+    await settle();
+    expect(r.violations).toEqual([]);
+    expect(rowNames()).toBeNull();
+    expect(H.table('intents').has(a.cid)).toBe(false);
+  });
 });

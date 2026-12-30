@@ -401,10 +401,22 @@ function onRemoteRow(id: string, engineKey: string, row: intents.Intent | undefi
   if (row.state === 'queued') kick(engineKey);
 }
 
+// Asked each time this tab takes the lease, once every intent row on disk has
+// been read into this tab (a send path tidying what a page that went left
+// behind without an intent: attachSend).
+const leaseRead = new Set<() => void>();
+export function onLeaseRead(fn: () => void): () => void {
+  leaseRead.add(fn);
+  return () => {
+    leaseRead.delete(fn);
+  };
+}
+
 // This tab took the lease: every row on disk is its to drain now, including
 // what a dead holder left in flight.
 async function onLease() {
   await intents.reload();
+  for (const fn of [...leaseRead]) fn();
   for (const k of intents.engineKeysWithIntents()) kick(k);
 }
 
