@@ -16,7 +16,8 @@ import {
   loadSandboxDocument
 } from '@/features/plugins/sandbox';
 
-const PAGE_MAX_BYTES = 1024 * 1024;
+// Match the engine's SHOW_HTML_MAX_BYTES, including existing cached cards.
+const PAGE_MAX_BYTES = 100 * 1024 * 1024;
 
 const STATE_FETCH_MS = 4000;
 
@@ -225,9 +226,10 @@ export function openHtmlViewer(file: CycFileRef, url?: string, opts: HtmlViewerO
     rawSource = source;
     downloadBtn.disabled = false;
 
-    if (source.length > PAGE_MAX_BYTES) {
+    const bytes = source.length <= PAGE_MAX_BYTES / 3 ? source.length : new Blob([source]).size;
+    if (bytes > PAGE_MAX_BYTES) {
       return fail(
-        `${file.name} is ${Math.round(source.length / 1024)}KB, over the ` +
+        `${file.name} is ${Math.round(bytes / 1024)}KB, over the ` +
           `${Math.round(PAGE_MAX_BYTES / 1024)}KB limit for an interactive page, so it was not run. ` +
           'Nothing was truncated.'
       );
