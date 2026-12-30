@@ -9,6 +9,7 @@ import {cyclog} from '@/shared/logging';
 import {
   abandonLocalUpload,
   aliasLocalUpload,
+  engineCopyReady,
   localUploadFile,
   localUploadUrl,
   rememberLocalUpload,
@@ -158,6 +159,10 @@ const heicRetries = new Map<string, () => void>();
 // looks at its rows and sends once every one is done.
 transfers.onResult((row) => {
   if (row.kind !== 'upload' || !row.ownerCid) return;
+  // A HEIC the engine converted: its JPEG exists now, and a tile that cannot
+  // paint the local HEIC paints that instead (localUploadUrls.whenEngineCopy).
+  const res = row.result as CycUpload | undefined;
+  if (res?.original && res.uploadId) engineCopyReady(row.key, uploadUrl(row.sessionId, res.uploadId));
   drain.kick(intents.engineKeyOfSessionId(row.sessionId));
 });
 

@@ -18,8 +18,10 @@ import {
   PENDING_LOCAL_SRC,
   localUploadFile,
   localUploadUrl,
+  whenEngineCopy,
   whenLocalUpload
 } from '@/features/composer/localUploadUrls';
+import {isHeicType} from './heic';
 import {cyclog} from '@/shared/logging';
 
 export {MEDIA_RETRY_WINDOW_MS, MEDIA_WIRE_WAIT_MS} from './resolveImage';
@@ -275,6 +277,18 @@ export function setTunnelSrc(img: HTMLImageElement, url: string, need?: Need): v
         bytes: local?.size ?? null,
         err: err instanceof Error ? err.name : typeof err
       });
+      // A pending HEIC in a browser that cannot decode HEIC: the engine is
+      // making the JPEG of it, and the tile paints that once its upload is in.
+      const copy = local && isHeicType(local.type) ? whenEngineCopy(url) : null;
+      if (copy) {
+        loading(true);
+        void copy.then((src) => {
+          if (img.dataset.cycSrc !== url) return;
+          if (src) setTunnelSrc(img, src, need);
+          else cannotShow();
+        });
+        return;
+      }
       cannotShow();
     }
   );

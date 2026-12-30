@@ -11,6 +11,7 @@ const shared = vi.hoisted(() => ({
   previews: [] as string[],
   abandoned: [] as string[],
   settled: [] as string[],
+  copies: [] as string[],
   rows: new Map<string, import('../engine/transfers/rows').TransferRow>(),
   resultHandlers: [] as ((row: import('../engine/transfers/rows').TransferRow) => void)[],
   // Keys a test holds in the real worker's enqueue gap: `enqueue` has returned
@@ -39,6 +40,9 @@ vi.mock('@/features/composer/localUploadUrls', () => ({
   },
   localUploadUrl: (): undefined => undefined,
   localUploadFile: (): undefined => undefined,
+  engineCopyReady: (key: string, src: string): void => {
+    shared.copies.push(`${key} => ${src}`);
+  },
   settleLocalUpload: (id: string): void => {
     shared.settled.push(id);
   },
@@ -966,6 +970,7 @@ describe('HEIC originals to an engine that converts them', () => {
     previews.length = 0;
     shared.abandoned.length = 0;
     shared.settled.length = 0;
+    shared.copies.length = 0;
     __resetForTest();
     intents.__resetForTest();
     sync.__resetLiveForTest();
@@ -1062,6 +1067,9 @@ describe('HEIC originals to an engine that converts them', () => {
       height: 64,
       original: {uploadId: 'orig-1', name: 'IMG_0006.HEIC', mime: 'image/heic'}
     });
+    // the moment its own upload finished, a tile that cannot paint the HEIC was
+    // told where the engine's JPEG is; nothing like it for the PNG
+    expect(shared.copies).toEqual(['k-0 => http://engine.test/upload/jpg-1']);
     // the PNG's engine id paints from its local file; the JPEG comes from the engine
     expect(previews).toContain('png-1');
     expect(previews).not.toContain('jpg-1');

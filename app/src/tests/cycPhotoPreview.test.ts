@@ -17,9 +17,11 @@ import {previewOf, resetPreviewCache, canPreview} from '../features/media/previe
 import {setTunnelSrc} from '../features/media/mediaBox';
 import {
   abandonLocalUpload,
+  engineCopyReady,
   pendingLocalSrc,
   rememberLocalUpload,
   localUploadUrl,
+  settleLocalUpload,
   __localUploadStats
 } from '../features/composer/localUploadUrls';
 
@@ -225,6 +227,49 @@ describe('chat photos', () => {
     expect(img.getAttribute('src')).toBeNull();
     expect(img.classList.contains('cyc-off')).toBe(true);
     expect(img.parentElement!.textContent).toContain("This image can't be shown here");
+  });
+  // A HEIC sent as its original to an engine that converts it, in a browser
+  // that cannot decode HEIC: the pending tile waits (pulsing) for the engine's
+  // JPEG, named the moment that file's own upload finished, instead of saying
+  // a photo that is on its way cannot be shown.
+  test("a pending HEIC this browser cannot decode pulses, then paints the engine's JPEG of it", async () => {
+    (globalThis as any).createImageBitmap = vi.fn(async (b: Blob) => {
+      if (b.type === 'image/heic') throw new DOMException('cannot decode', 'InvalidStateError');
+      decoded.push(b);
+      return {width: 1600, height: 1200, close: vi.fn()};
+    });
+    const jpeg = new File(['j'], 'IMG_6.jpg', {type: 'image/jpeg'});
+    imageBlob.mockResolvedValue(jpeg);
+    const f = new File(['h'], 'IMG_6.HEIC', {type: 'image/heic'});
+    rememberLocalUpload('key-h', f, {pending: true});
+    const img = box();
+    const holder = img.parentElement!;
+    setTunnelSrc(img, localUploadUrl('key-h')!, {w: 320, h: 320, fit: 'cover'});
+    await vi.waitFor(() => expect(__localUploadStats().waiting).toBe(1));
+    expect(holder.className).toMatch(/cyc-media-pulse/);
+    expect(holder.querySelector('.cyc-media-gone')).toBeNull();
+    engineCopyReady('key-h', 'http://127.0.0.1:1/upload/jpg-6');
+    await vi.waitFor(() => expect(img.src).toMatch(/preview$/));
+    expect(imageBlob).toHaveBeenCalledWith('http://127.0.0.1:1/upload/jpg-6', expect.anything());
+    expect(decoded).toEqual([jpeg]);
+    expect(img.dataset.cycSrc).toBe('http://127.0.0.1:1/upload/jpg-6');
+    expect(holder.querySelector('.cyc-media-gone')).toBeNull();
+    expect(__localUploadStats().waiting).toBe(0);
+    settleLocalUpload('key-h');
+  });
+  test('a pending HEIC whose send lets go before any JPEG says it cannot be shown', async () => {
+    (globalThis as any).createImageBitmap = vi.fn(async () => {
+      throw new DOMException('cannot decode', 'InvalidStateError');
+    });
+    rememberLocalUpload('key-x', new File(['h'], 'IMG_X.HEIC', {type: 'image/heic'}), {pending: true});
+    const img = box();
+    setTunnelSrc(img, localUploadUrl('key-x')!, {w: 320, h: 320, fit: 'cover'});
+    await vi.waitFor(() => expect(__localUploadStats().waiting).toBe(1));
+    settleLocalUpload('key-x'); // cancelled, or refused
+    await vi.waitFor(() =>
+      expect(img.parentElement!.querySelector('.cyc-media-gone-undecodable')).toBeTruthy()
+    );
+    expect(__localUploadStats().waiting).toBe(0);
   });
   // After a reload a pending album paints before its files are read back from
   // the vault, and a reused row is never repainted by later renders: the tile

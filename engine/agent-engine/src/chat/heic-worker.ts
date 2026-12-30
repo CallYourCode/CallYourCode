@@ -65,7 +65,8 @@ async function convert(job: HeicJob): Promise<HeicAnswer> {
   try {
     if (!images.length) {
       return { ok: false, error: "the HEIC photo could not be read" +
-        (parsed.said ? ` (${parsed.said.replace(/^Could not parse HEIF file\s*/, "").slice(0, 160)})` : "") };
+        (parsed.said ? ` (${parsed.said.replace(/^Could not parse HEIF file\s*/, "").replace(/\s+/g, " ")
+          .trim().slice(0, 160)})` : "") };
     }
     const primary = images.find((i) => libheif.heif_image_handle_is_primary_image(i.handle)) ?? images[0];
     const width = primary.get_width();

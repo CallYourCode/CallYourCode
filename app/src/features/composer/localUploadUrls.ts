@@ -61,6 +61,51 @@ export function whenLocalUpload(uploadId: string): Promise<LocalUploadAnswer> {
 export function abandonLocalUpload(uploadId: string, instead?: string): void {
   wake(uploadId, instead);
 }
+
+// THE ENGINE'S COPY OF A PENDING FILE THIS BROWSER CANNOT PAINT. A HEIC sent as
+// its original to an engine that converts it is held here like any pending
+// file, but a browser that cannot decode HEIC has no picture of it. Its tile
+// waits for the JPEG the engine made instead (attachSend names it the moment
+// that file's own upload finished, long before the whole album's wire goes),
+// rather than saying the photo cannot be shown. By transfer key; cleared when
+// the send lets go of the key, which also ends any wait (answer undefined).
+const copies = new Map<string, string>();
+const copyWaiting = new Map<string, Waiter>();
+export function engineCopyReady(transferKey: string, src: string): void {
+  copies.set(transferKey, src);
+  const w = copyWaiting.get(transferKey);
+  if (w) {
+    copyWaiting.delete(transferKey);
+    w.resolve(src);
+  }
+}
+function endCopyWait(transferKey: string): void {
+  copies.delete(transferKey);
+  const w = copyWaiting.get(transferKey);
+  if (w) {
+    copyWaiting.delete(transferKey);
+    w.resolve(undefined);
+  }
+}
+// The wait for the engine's copy of the pending file behind `objectUrl`, or
+// null when that URL is not a pending file's.
+export function whenEngineCopy(objectUrl: string): Promise<string | undefined> | null {
+  let key: string | undefined;
+  for (const [id, e] of entries) {
+    if (e.pending && e.objectUrl === objectUrl) key = id;
+  }
+  if (!key) return null;
+  const ready = copies.get(key);
+  if (ready) return Promise.resolve(ready);
+  let w = copyWaiting.get(key);
+  if (!w) {
+    let resolve!: (a?: LocalUploadAnswer) => void;
+    const promise = new Promise<LocalUploadAnswer>((r) => (resolve = r));
+    w = {promise, resolve};
+    copyWaiting.set(key, w);
+  }
+  return w.promise as Promise<string | undefined>;
+}
 // object URL -> its file, so a preview painter can read the picked bytes
 // directly (and keep them) instead of depending on the URL staying unrevoked.
 const fileOfUrl = new Map<string, File>();
@@ -117,6 +162,7 @@ export function aliasLocalUpload(fromId: string, toId: string): boolean {
 // uploadId, see aliasLocalUpload) or the send was cancelled. The key's id goes;
 // an entry another id still holds becomes cache, counted and evictable.
 export function settleLocalUpload(transferKey: string): void {
+  endCopyWait(transferKey);
   const e = entries.get(transferKey);
   if (!e) return wake(transferKey);
   entries.delete(transferKey);
@@ -153,5 +199,10 @@ export function __localUploadStats(): {
 } {
   let pending = 0;
   for (const e of new Set(entries.values())) if (e.pending) pending++;
-  return {entries: entries.size, countedBytes: totalBytes, pending, waiting: waiting.size};
+  return {
+    entries: entries.size,
+    countedBytes: totalBytes,
+    pending,
+    waiting: waiting.size + copyWaiting.size
+  };
 }
