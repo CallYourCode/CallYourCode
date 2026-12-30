@@ -14,7 +14,7 @@ import { FILE_MODE, mkdirPrivate, mkdirPrivateSync, writePrivate } from "../../.
 import { docDirsOf, photoDirFor, photoOf, photoRecOf, sessions, setPhotoRec, thumbDirFor, type PhotoRec } from "../sessions/session-state.ts";
 import { broadcastSessions } from "../sessions/sessions-frame.ts";
 import { UPLOAD_MAX, isRecordedByCaller } from "../chat/uploads.ts";
-import { convertHeic, heicMime, heicSupported, heicViewName, isHeicUpload } from "../chat/heic.ts";
+import { convertHeic, heicMime, heicRefusalText, heicSupported, heicViewName, isHeicUpload } from "../chat/heic.ts";
 import { chmod, unlink } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -162,10 +162,11 @@ export async function mediaRoutes(ctx: RoutesCtx, req: Request, url: URL, path: 
         await unlink(viewStored).catch(() => {});
         ctx.uploads.holding.delete(uploadId);
         ctx.uploads.holding.delete(viewId);
+        const said = heicRefusalText(conv);
         ctx.log("upload.heic-refused", { uploadId, bytes: size, ms: conv.ms, waitedMs: conv.waitedMs,
-          error: conv.error, status: 415,
+          reason: conv.reason, detail: conv.detail, said, status: 415,
           why: "the HEIC could not be converted to a JPEG, so neither file is kept and the sender is told" });
-        return json({ error: conv.error }, 415);
+        return json({ error: said }, 415);
       }
       ctx.uploads.minted.add(uploadId);
       ctx.uploads.minted.add(viewId);

@@ -76,5 +76,48 @@
   "sha256": "a9c8a46924afca4e56d7d0dc843f8d78c0e821bbdaa0e303b2607fa55aa7d799",
   "displayed": null,
   "orientation": null
+ },
+ {
+  "name": "grid-o6.heic",
+  "mime": "image/heic",
+  "kind": "heic",
+  "bytes": 4949,
+  "sha256": "9024f6919273068b5021847e3237fd1f116c4a450abb6130cba8b1a698e50391",
+  "displayed": [
+   190,
+   250
+  ],
+  "orientation": 6,
+  "tiles": [
+   3,
+   4,
+   64
+  ]
+ },
+ {
+  "name": "grid-48mp-o6.heic",
+  "mime": "image/heic",
+  "kind": "heic",
+  "bytes": 33499,
+  "sha256": "d2295a8c91b9b73d6f2d2164658b51c5736e21ff994ce485279f1cb467d49aa1",
+  "displayed": [
+   6048,
+   8064
+  ],
+  "orientation": 6,
+  "tiles": [
+   12,
+   16,
+   512
+  ]
+ },
+ {
+  "name": "lie-small-80mp.heic",
+  "mime": "image/heic",
+  "kind": "invalid",
+  "bytes": 18520,
+  "sha256": "23c4e99685576442e67661c2abf666f5ab3e1addfe43bc8d07167617f7ee9673",
+  "displayed": null,
+  "orientation": null
  }
 ]

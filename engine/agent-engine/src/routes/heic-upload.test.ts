@@ -132,19 +132,39 @@ test("a HEIC that cannot be read is refused with a fronted 415 in words, and not
   const { fin, body } = await transfer(bad, "IMG_9999.HEIC", "image/heic", "c-heic-3");
   expect(fin.status).toBe(415);
   expect(fin.headers.get("x-cyc-fronted")).toBe("1");
-  expect(String(body.error)).toContain("the HEIC photo could not be read");
+  expect(body.error).toBe("this HEIC photo could not be read; it may be damaged or incomplete");
   expect(await stagedNames()).toEqual(before);
   expect(logs.some((l) => l.event === "upload.heic-refused")).toBe(true);
 });
 
-test("an 80 MP HEIC is refused from its stated size, quickly, and nothing is kept", async () => {
+test("an 80 MP HEIC is refused from its coded stream, quickly, and nothing is kept", async () => {
   const before = await stagedNames();
   const t0 = performance.now();
   const { fin, body } = await transfer(await fixture("huge-flat.heic"), "PANO.HEIC", "image/heic", "c-heic-4");
   expect(performance.now() - t0).toBeLessThan(3000);
   expect(fin.status).toBe(415);
-  expect(String(body.error)).toContain("10000 x 8000 (80 MP)");
+  expect(body.error).toBe("this HEIC photo decodes to 80 MP, over the 50 MP the engine converts");
   expect(await stagedNames()).toEqual(before);
+});
+
+/* The verifier's file: 80 MP of stream under an `ispe` saying 100 x 80. The
+ * refusal the sender reads is the engine's fixed sentence; before the coded-
+ * stream budget it was "the HEIC converter stopped: 1 | var libheif=(()=>{..."
+ * after the whole stream had been decoded. */
+test("a HEIC claiming a small size over an 80 MP stream is refused early in plain words, and the next photo converts", async () => {
+  const before = await stagedNames();
+  const t0 = performance.now();
+  const { fin, body } = await transfer(await fixture("lie-small-80mp.heic"), "IMG_LIE.HEIC", "image/heic", "c-heic-lie");
+  expect(performance.now() - t0).toBeLessThan(3000);
+  expect(fin.status).toBe(415);
+  expect(fin.headers.get("x-cyc-fronted")).toBe("1");
+  expect(body).toEqual({ error: "this HEIC photo decodes to 80 MP, over the 50 MP the engine converts" });
+  expect(await stagedNames()).toEqual(before);
+  const refused = logs.filter((l) => l.event === "upload.heic-refused").at(-1)!;
+  expect(refused.fields).toMatchObject({ reason: "too-big", status: 415 });
+  const next = await transfer(await fixture("o5.heic"), "IMG_0005.HEIC", "image/heic", "c-heic-after-lie");
+  expect(next.fin.status).toBe(200);
+  expect(next.body).toMatchObject({ name: "IMG_0005.jpg", mime: "image/jpeg", width: 48, height: 64 });
 });
 
 test("a direct POST of a HEIC whose type the client dropped is converted too", async () => {

@@ -1,92 +1,92 @@
 /* THE HEIC CONVERSION ITSELF, on its own thread (see chat/heic.ts for why and
  * for the limits it is handed).
  *
- * One job per message: read the stored original, check it is a HEIF file at
- * all, parse the container, check the primary image's size, and only then
- * decode its pixels (transformations applied: libheif turns irot/imir into an
- * upright image, so the JPEG needs no Orientation tag and carries none), encode
- * a JPEG and write it 0600 at `dest`. The answer is {ok, width, height, bytes}
- * or {ok: false, error} in words the bubble can show. Nothing here touches the
- * original.
+ * One job per message:
+ *   1. read the stored original;
+ *   2. account for what decoding it will cost from its own coded streams
+ *      (chat/heif-budget.ts), and refuse before the decoder sees it if that is
+ *      over the limits, or if the file is not one this can account for;
+ *   3. read it into a libheif context of our own, with libheif's own size limit
+ *      set as well (it checks what the container claims);
+ *   4. decode the primary picture, transformations applied (libheif turns
+ *      irot/imir into an upright image, so the JPEG needs no Orientation tag and
+ *      carries none), checking the decoded plane is exactly the size libheif
+ *      reported before a byte of it is copied;
+ *   5. encode a JPEG and write it 0600 at `dest`.
+ * The answer is {ok, width, height, bytes} or {ok: false, reason} where reason
+ * is one of a fixed set of codes: the words the sender reads are chosen from
+ * those codes in chat/heic.ts, so no decoder message, stack, source text or
+ * path can reach a bubble. `detail` is for the engine's own log only.
+ * Nothing here touches the original.
  *
  * libheif-js (WASM, LGPL-3.0) and jpeg-js (BSD-3-Clause) are pinned in
  * package.json; neither runs an install script, neither reaches the network.
  */
 
-import libheif, { type HeifImage } from "libheif-js/wasm-bundle.js";
+import libheif, { type HeifContext, type HeifHandle } from "libheif-js/wasm-bundle.js";
 import { encode } from "jpeg-js";
 import { writePrivate } from "../../../shared/runfiles.ts";
+import { heifDecodeBudget } from "./heif-budget.ts";
 
 declare const self: Worker;
 
 export type HeicJob = { src: string; dest: string; maxPixels: number; quality: number };
+export type HeicRefusal = "not-heif" | "unreadable" | "unsupported" | "too-big" | "decode-failed"
+  | "converter-failed" | "timeout" | "too-many-bytes" | "gone";
 export type HeicAnswer =
   | { ok: true; width: number; height: number; bytes: number; decodeMs: number; encodeMs: number }
-  | { ok: false; error: string };
+  | { ok: false; reason: HeicRefusal; mp?: number; mb?: number; limitMb?: number; detail?: string };
 
-/* The brands of an HEVC-coded HEIF still or sequence (and the two generic HEIF
- * brands iPhones list beside them). Anything else is not a HEIC, whatever its
- * name says, and is refused before libheif is asked to parse it. */
-const HEIF_BRANDS = new Set(["heic", "heix", "heim", "heis", "hevc", "hevx", "hevm", "hevs",
-  "mif1", "msf1"]);
-
-function brandsOf(b: Uint8Array): string[] {
-  if (b.length < 16) return [];
-  const ascii = (at: number) => String.fromCharCode(b[at], b[at + 1], b[at + 2], b[at + 3]);
-  if (ascii(4) !== "ftyp") return [];
-  const size = Math.min(b.length, (b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]) >>> 0);
-  const out = [ascii(8)];
-  for (let at = 16; at + 4 <= size; at += 4) out.push(ascii(at));
-  return out;
-}
-
-/* libheif-js reports why a parse failed only on console.log; the words are
- * taken for the answer instead of being lost in the engine's output. */
-function capturingLog<T>(f: () => T): { value: T; said: string } {
-  const lines: string[] = [];
-  const log = console.log;
-  console.log = (...a: unknown[]) => { lines.push(a.map(String).join(" ")); };
-  try {
-    return { value: f(), said: lines.join("; ") };
-  } finally {
-    console.log = log;
-  }
-}
+const refuse = (reason: HeicRefusal, detail: string, mp?: number): HeicAnswer =>
+  ({ ok: false, reason, detail: detail.replace(/\s+/g, " ").slice(0, 160), ...(mp ? { mp } : {}) });
 
 async function convert(job: HeicJob): Promise<HeicAnswer> {
   const bytes = new Uint8Array(await Bun.file(job.src).arrayBuffer());
-  const brands = brandsOf(bytes);
-  if (!brands.some((b) => HEIF_BRANDS.has(b))) {
-    return { ok: false, error: "this file is named or typed as HEIC but is not a HEIC/HEIF image" };
-  }
-  const decoder = new libheif.HeifDecoder();
-  const parsed = capturingLog(() => decoder.decode(bytes));
-  const images: HeifImage[] = parsed.value;
+  const budget = heifDecodeBudget(bytes, job.maxPixels);
+  if (!budget.ok) return refuse(budget.reason, budget.detail, budget.codedPixels);
+
+  const ctx: HeifContext | null = libheif.heif_context_alloc();
+  if (!ctx) return refuse("converter-failed", "no heif context");
+  const handles: HeifHandle[] = [];
   try {
-    if (!images.length) {
-      return { ok: false, error: "the HEIC photo could not be read" +
-        (parsed.said ? ` (${parsed.said.replace(/^Could not parse HEIF file\s*/, "").replace(/\s+/g, " ")
-          .trim().slice(0, 160)})` : "") };
+    libheif._heif_context_set_maximum_image_size_limit(ctx.$$.ptr, Math.floor(Math.sqrt(job.maxPixels)));
+    const read = libheif.heif_context_read_from_memory(ctx, bytes);
+    if (read.code !== libheif.heif_error_code.heif_error_Ok) return refuse("unreadable", read.message || "read");
+    const ids = libheif.heif_js_context_get_list_of_top_level_image_IDs(ctx);
+    if (!ids || ids.code || !ids.length) return refuse("unreadable", "no images");
+    let primary: HeifHandle | null = null;
+    for (let i = 0; i < ids.length; i++) {
+      const handle = libheif.heif_js_context_get_image_handle(ctx, ids[i]);
+      if (!handle || handle.code) continue;
+      handles.push(handle);
+      if (!primary || libheif.heif_image_handle_is_primary_image(handle)) primary = handle;
     }
-    const primary = images.find((i) => libheif.heif_image_handle_is_primary_image(i.handle)) ?? images[0];
-    const width = primary.get_width();
-    const height = primary.get_height();
-    /* THE SIZE IS CHECKED BEFORE ANY PIXEL EXISTS. The container says how big
-     * the picture is; an 80 MP image in an 18 KB file is a few lines of
-     * metadata until display() is called, and then it is a gigabyte. */
+    if (!primary) return refuse("unreadable", "no image handle");
+    const width = libheif.heif_image_handle_get_width(primary);
+    const height = libheif.heif_image_handle_get_height(primary);
     if (!(width > 0 && height > 0) || width > 65535 || height > 65535) {
-      return { ok: false, error: `the HEIC photo reports an impossible size (${width} x ${height})` };
+      return refuse("unreadable", `impossible size ${width}x${height}`);
     }
-    if (width * height > job.maxPixels) {
-      const mp = (n: number) => Math.round(n / 1e6);
-      return { ok: false, error: `the HEIC photo is ${width} x ${height} (${mp(width * height)} MP), ` +
-        `over the ${mp(job.maxPixels)} MP this engine converts` };
-    }
+    if (width * height > job.maxPixels) return refuse("too-big", `shown ${width}x${height}`, width * height);
+
     const t0 = performance.now();
-    const data = new Uint8ClampedArray(width * height * 4);
-    const shown = await new Promise<boolean>((resolve) =>
-      primary.display({ data, width, height }, (out) => resolve(!!out)));
-    if (!shown) return { ok: false, error: "the HEIC photo's pixels could not be decoded" };
+    const decoded = libheif.heif_js_decode_image2(primary, libheif.heif_colorspace.heif_colorspace_RGB,
+      libheif.heif_chroma.heif_chroma_interleaved_RGBA);
+    if (!decoded || decoded.code) return refuse("decode-failed", "decode");
+    let data: Uint8ClampedArray | null = null;
+    try {
+      const plane = decoded.channels.find((c) => c.id === libheif.heif_channel.heif_channel_interleaved);
+      const row = width * 4;
+      if (!plane || plane.width !== width || plane.height !== height || plane.stride < row ||
+        plane.data.length < plane.stride * (height - 1) + row) {
+        return refuse("decode-failed", `plane ${plane?.width}x${plane?.height} for ${width}x${height}`);
+      }
+      data = new Uint8ClampedArray(width * height * 4);
+      if (plane.stride === row) data.set(plane.data.subarray(0, row * height));
+      else for (let y = 0; y < height; y++) data.set(plane.data.subarray(y * plane.stride, y * plane.stride + row), y * row);
+    } finally {
+      libheif.heif_image_release(decoded.image);
+    }
     const t1 = performance.now();
     const jpeg = encode({ data, width, height }, job.quality);
     const t2 = performance.now();
@@ -94,15 +94,14 @@ async function convert(job: HeicJob): Promise<HeicAnswer> {
     return { ok: true, width, height, bytes: jpeg.data.byteLength,
       decodeMs: Math.round(t1 - t0), encodeMs: Math.round(t2 - t1) };
   } finally {
-    for (const i of images) i.free();
-    if (decoder.decoder) libheif.heif_context_free(decoder.decoder);
+    for (const h of handles) libheif.heif_image_handle_release(h);
+    libheif.heif_context_free(ctx);
   }
 }
 
 self.onmessage = (ev: MessageEvent<HeicJob>) => {
   convert(ev.data).then(
     (answer) => postMessage(answer),
-    (e: unknown) => postMessage({ ok: false, error: "the HEIC conversion failed: " +
-      String((e as Error)?.message ?? e).slice(0, 160) } satisfies HeicAnswer),
+    (e: unknown) => postMessage(refuse("decode-failed", (e as Error)?.name ?? "error")),
   );
 };
